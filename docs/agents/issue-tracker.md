@@ -3,6 +3,30 @@
 Issues and specs live in GitHub Issues for `XannMagus/cyoa-rs`.
 Use the `gh` CLI from this clone.
 
+## Work lifecycle
+
+New work is documented through an issue and a pull request, including work by the
+sole contributor. Issues define the intended change; pull requests review its
+implementation and evidence.
+
+1. Start with an issue stating the problem, scope, acceptance criteria and relevant
+   contract IDs. Separate accepted product requirements from proposed technical
+   choices. Resolve scope-changing questions there before implementing them.
+2. Create a focused branch from current `main`, associated with that issue. Keep
+   commits atomic and self-contained; split unrelated changes into separate commits
+   and, when independently reviewable, separate issues/PRs.
+3. Update the issue when decisions or scope change. Amend current repository docs
+   alongside implementation; an issue thread does not replace maintained contracts.
+4. Open a PR against `main` linking the issue. Explain the resulting behavior,
+   validation and remaining limitations. Use `Closes #N` when merging the PR should
+   resolve the issue; use `Refs #N` for partial work.
+5. Finish the issue after its acceptance criteria are met and the change is merged.
+   Start the next task on its own branch rather than extending a completed branch.
+
+Use checks appropriate to the change. Documentation-only work needs link and diff
+review; implementation retains the required shared contract/mutation gate. Do not
+claim tests or live-backend verification that were not run.
+
 ## Operations
 
 - Create: `gh issue create --title "..." --body-file <file>`.
@@ -20,13 +44,14 @@ Write multiline bodies to a temporary file and use `--body-file`.
 “Publish to the issue tracker” means create a GitHub issue.
 “Fetch the relevant ticket” means read that issue.
 
-## Pull requests as a triage surface
+## Pull requests as a review surface
 
-**PRs as a request surface: no.**
+Issues are the request/specification surface. PRs carry the concrete change for
+review, with an issue link and validation; they do not replace the issue's scope.
 
 ## Wayfinding
 
-A map is an issue labelled `wayfinder:map`; its tickets are sub-issues
+When using Wayfinder, a map is an issue labelled `wayfinder:map`; its tickets are sub-issues
 labelled `wayfinder:research`, `wayfinder:prototype`, `wayfinder:grilling`,
 or `wayfinder:task`.
 

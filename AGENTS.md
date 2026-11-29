@@ -95,8 +95,9 @@ reference for the port, not a tooling dependency.
 
 ### Issue tracker
 
-Track issues in GitHub Issues for `XannMagus/cyoa-rs`. Before ticket operations,
-read `docs/agents/issue-tracker.md`.
+New work starts with a GitHub issue for `XannMagus/cyoa-rs`, proceeds on a focused
+branch and is reviewed through a linked PR. Before starting a new task or operating
+on tickets/PRs, read `docs/agents/issue-tracker.md` for the workflow.
 
 ### Triage labels
 

@@ -268,6 +268,10 @@ behavioral differences documented in the contracts.
 
 ## Where to start
 
+New work follows an issue → focused branch → linked PR workflow, including solo
+development. Keep commits atomic and update current documentation with the change.
+See [the work lifecycle](docs/agents/issue-tracker.md#work-lifecycle).
+
 [GLOSSARY.md](GLOSSARY.md) defines the adventure's domain vocabulary. The
 [ADR index](docs/adr/README.md) collects established decision rationale and maps
 it to the authoritative project contracts, including their remaining obligations.
