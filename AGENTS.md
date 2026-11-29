@@ -1,19 +1,18 @@
 # Agent instructions
 
 Read `PLAN.md` in full before doing anything else in this repo. It is the
-architecture, the reasoning behind every non-obvious decision, the build order,
-and a ranked risk list — not a summary to skim.
+architecture, design rationale and current development guidance.
 
-Two things in there apply directly to you as an implementing agent, regardless
+Three things in there apply directly to you as an implementing agent, regardless
 of which coding agent you are:
 
-1. **"Backend parity and cross-agent handoff"** (in `PLAN.md`, right before the
-   two backend sections). This project has two co-equal inference backends —
+1. **"Backend parity and cross-agent handoff"** (in `PLAN.md`).
+   This project has two co-equal inference backends —
    `claude -p` (Claude Code) and `codex exec` (OpenAI Codex CLI) — and is
    implemented across sessions that each have only one of them authenticated.
-   Verify the backend matching your own CLI against real, live calls; scaffold
-   the other from its published docs and mark it unverified. Don't treat either
-   backend as the primary one.
+   For backend changes, verify the matching authenticated CLI with real calls;
+   mark unexercised assumptions explicitly. Both adapters are implemented and
+   have independent live evidence. Neither backend is primary.
 2. Each backend's status lives in its own file, `reference/01-claude-cli.md` or
    `reference/02-codex-cli.md` — a "Confirmed" section (only things actually run
    and observed) and an "Open questions" section (documented but not exercised).
@@ -63,7 +62,9 @@ acceptance scenario are implemented. Both real subprocess adapters and Linux
 headless/demo play are implemented; both Codex's and Claude's live headless gates
 passed, completing Phase 1. Phase 2 persistence is implemented with its full
 acceptance audit; see `reviews/2026-10-05-persistence-s7/README.md`. The pre-Phase 3
-cleanup is in `reviews/2026-10-05-cleanup/README.md`; the handwritten behavioral
+cleanup is in `reviews/2026-10-05-cleanup/README.md`. The reusable application
+library and ownership cleanup are complete; see
+`reviews/2026-11-03-iso-functional-cleanup/README.md`. The handwritten behavioral
 mutations are listed in `scripts/mutations/manifest.json`. TUI and export are subsequent work — see `README.md`'s
 "Status". The contract gate also runs isolated behavioral
 mutations; stale patches, compiler failures and missing tests must fail the gate,
@@ -106,3 +107,10 @@ read `docs/agents/triage-labels.md`.
 
 Use a single-context glossary and ADR layout. Before domain exploration,
 read `docs/agents/domain.md`.
+
+## Documentation maintenance
+
+Amend current docs in place. Keep history only when it explains a current decision
+or belongs to an explicit development log or verification record. Use Git for old
+versions; remove fulfilled handoffs and superseded instructions rather than keeping
+them behind corrective prefaces. Update inbound links when removing a document.

@@ -1,7 +1,7 @@
 # Codex adapter step 3 — private protocol decoder
 
 Baseline: `d25d004`, clean working tree. The next unfinished dependency was the
-[step-3 handoff](../../docs/plans/phase1-codex-step3-handoff.md), after frozen
+[step-3 handoff](https://github.com/XannMagus/cyoa-rs/blob/b7c15be3dd933f5e2b5f829dca34f31a58c73b37/docs/plans/phase1-codex-step3-handoff.md), after frozen
 0.157.1 discovery and offline request preparation. This implements that bounded
 slice in one atomic commit with its tests, registry and evidence. The user's
 request explicitly authorized implementation and atomic commits.

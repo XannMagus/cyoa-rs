@@ -95,7 +95,7 @@ subprocess's captured stdout/stderr separately, because a diagnostic stream may
 contain invalid UTF-8 and lossy display must never replace the retained bytes.
 `BackendError`'s `Cancelled`/`Unavailable`/`Timeout`/`Generation` variants each
 carry it, distinct from `Generation`'s `raw_response` (the actual structured
-payload). A real process boundary — `subprocess_fixture`, an ungated `[[bin]]`
+payload). A real process boundary — `subprocess_fixture`, a `[[bin]]` gated by `test-fixtures`
 of `cyoa-infrastructure` never wired into `cyoa-cli`'s command surface, driven
 by the test-only `FixtureBackend` in `tests/support/fixture_backend.rs` — proves
 CRLF, non-UTF-8 bytes, and exact quoted/Unicode payloads all survive
@@ -103,9 +103,9 @@ unmodified, and that the fixture's reported argv/stdin match exactly what its
 caller sent. Evidence: `cyoa-infrastructure/tests/backend_contract.rs`.
 `FixtureBackend`'s "no stdout at all" (`Unavailable`) versus "stdout present
 but the process still failed" (`Generation`) split on nonzero exit is this
-harness's own adapter policy, not yet production-owned code; Phase 1 item 3's
-process supervisor and item 4/5's vendor codecs are expected to adopt the same
-distinction, not a claim that a real `claude`/`codex` process already does.
+harness's own adapter policy. Production process outcomes and vendor event
+acceptance have separate supervisor and codec regressions; the fixture alone
+does not establish live CLI behavior.
 
 ### TEXT-002 Unicode lowercase is the matching policy
 
@@ -282,7 +282,8 @@ DTOs into these domain types, colocated per struct (the `clocker` `TimeLogEntryD
 pattern): blank wire strings map to `None`, `upcoming_events`' null-vs-empty
 distinction survives the mapping, incomplete generated characters are dropped
 rather than failing the whole cast, and an unrecognized `QuickActionKind` maps to
-`Other` rather than erroring. Save DTOs remain future work. Evidence:
+`Other` rather than erroring. Separate save DTOs validate stored history without
+applying tolerant model-output repair. Evidence:
 architecture/domain decisions in PLAN, `6290701`, and `wire_mapping`'s tests.
 
 Invalid telemetry policy (2026-09-25, Phase 1 item 2): a vendor-reported
@@ -417,7 +418,8 @@ backend-specific finding too, not only schema generation.
 
 ### TOOLING-001 No Python tooling dependency
 
-**Partial: current checks use Bash/Rust; future additions require review.** Small
+**Partial: the shared game gate uses Bash/Rust; optional Floorplan tooling uses
+Node.js with explicit user authorization. Future additions require review.** Small
 checks use shell; larger tools use Rust. Copied Python is source reference only;
 tests must not execute it to establish project-specific expectations. CI and local
 verification use the same contract gate. Adding a Python interpreter or package as
@@ -467,13 +469,13 @@ shipped live headless gates complete.**
 Claude and Codex are peers behind inward-owned ports, not primary and
 fallback. Use stateless calls and subscription auth; never silently switch to paid
 API auth. Test the shared contract against scripted and both concrete adapters.
-Each backend needs its own actual live evidence before "verified" or v1 completion;
-the other backend remains explicitly unverified when auth is unavailable. Optional
+Each backend needs its own actual live evidence before "verified" or a new backend release gate;
+any new unexercised behavior remains explicitly unverified when auth is unavailable. Optional
 list-price estimates are not subscription charges. CLI flag facts come from each
 reference file's evidence, not inference from the other vendor. No fabricated live
 tests and no credentials/network required by this contract gate.
 
-Remaining: v1 completion through the TUI on both backends; full Codex account/tool isolation is unverified (`reference/02-codex-cli.md`); `cyoa doctor` checks for both backends are not implemented.
+Remaining: future TUI acceptance on both backends; full Codex account/tool isolation is unverified (`reference/02-codex-cli.md`); `cyoa doctor` checks for both backends are not implemented.
 
 Codex step 4 verifies subscription auth at construction with `login status`, using
 the same executable/HOME/CODEX_HOME/PATH as generation. Unknown or conflicting
@@ -599,11 +601,12 @@ record path at the real-child boundary.
 **Partial: terminal-independent controller/worker, Linux headless/demo and
 persistence use cases/version-one codec, supervised local atomic storage and
 autosave/headless persistence and Phase 2 acceptance enforced; TUI and export
-pending.** Rust TUI and headless demo replace the Qt/calibre host. Keep vendor and
+pending.** The Linux REPL is the implemented MVP replacing the Qt/calibre host. Keep vendor and
 filesystem work in adapters, one generation in flight, application-owned canonical state,
 worker progress messages, cancellable children, cached narrative wrapping. Do not
 hold a state mutex during a model call. Save atomically with backup and versioned
-migrations; Markdown/EPUB export are in v1, images are behind a disabled port in v1.
+migrations. TUI and Markdown/EPUB export are deferred capabilities; images remain
+behind a disabled port.
 Every save file is published by exactly one rename and so keeps one link: first
 create uses `RENAME_NOREPLACE`, and only where the filesystem rejects that flag
 does it fall back to a plain rename after the in-lock occupancy recheck. Never a
@@ -615,11 +618,13 @@ A demo snapshot never exceeds its scenario: `DemoScenarioId::passages` owns the
 length (harbour-v1: five), and `SaveSnapshot::new` is the only constructor, so the
 codec, the session and a startup load cannot hold an oversized demo snapshot. The
 limit had been the literal 5 in both the codec and presentation (2026-10-05 review).
-Acceptance: scripted lifecycle/cancellation/state-unchanged-on-error tests, frozen
-save migrations, original-limit round trips, synthetic UI-event/cache tests, and
-export fixtures. PLAN retains the full build order and acceptance scenarios.
+Implemented acceptance covers scripted lifecycle/cancellation/state-unchanged-on-error,
+version-one save reconstruction, synthetic migration dispatch and original-limit
+round trips. TUI rendering/cache tests and export fixtures become obligations when
+those deferred features are selected; they are not current enforcement claims.
 
-Remaining: TUI (Phases 3 and 4), Markdown/EPUB export (Phase 5); images stay behind the disabled port in v1.
+Remaining: TUI and Markdown/EPUB export, with no selected implementation order;
+images stay behind the disabled port.
 
 Controller/worker item 6 was implemented (2026-10-02) through presentation session
 and real-thread tests, the unchanged Phase 0 fixture through the full runtime,
@@ -703,7 +708,7 @@ Generation-boundary follow-up (2026-09-24): ARCH-002 now also requires
 `WorldOutline`, before any cast exists. The boundary regression deserializes real
 JSON shapes, preserves distinct namesakes, removes exact records, selects the
 actual protagonist, and checks repaired IDs reach the opening prompt. This does
-not yet establish application orchestration or backend call counts.
+not by itself establish application orchestration or backend call counts.
 
 LIMITS-001 generation request policy: playable requests range from
 `max(3, min_playable_characters)` to `max(5, min_playable_characters)`; NPC requests
@@ -744,7 +749,8 @@ retry, state equality on error, exact diagnostic bytes, no pre-cancel call, edit
 outline use, namesake preservation, repaired IDs in later prompts, exactly one
 opening identity instruction and no separate deduplication call. Active current
 and original restore policies reach prompts, schema descriptions and merged event
-caps. Persistence and live subprocess adapters remain pending.
+caps. Separate persistence and subprocess tests/evidence cover storage and concrete
+CLI boundaries.
 
 ### STREAM-001 Preview text never authorizes a state commit
 
@@ -753,7 +759,7 @@ Codex protocol decoding and Backend reconciliation, and offline Claude event
 decoding and Backend reconciliation, enforced, with a bounded live adapter run for
 each backend; controller/worker and Linux headless I/O acceptance enforced.**
 
-Remaining: TUI preview rendering and cache (Phase 3); terminal I/O on non-Linux hosts is unsupported.
+Remaining: future TUI preview rendering and cache; terminal I/O on non-Linux hosts is unsupported.
 
 Controller slice (2026-10-02; moved inward 2026-11-03): application retains canonical state, tracks typed
 request IDs/base revisions, and rejects stale, duplicate and cancelled terminal
@@ -819,7 +825,7 @@ splits with independently known narrative text, cover escapes/nesting/surrogates
 and compare complete versus chunked committed state across 32 seeds. Failure after
 preview and cancellation during preview leave complete state unchanged. This does
 not verify CLI byte decoding, process killing/reaping, or vendor stream events;
-each concrete backend must gain those tests and live evidence in Phase 1.
+each concrete backend has separate process/codec tests and dated live evidence.
 
 Phase 1 item 3 (`cyoa-infrastructure/src/backends/process.rs`, Linux-tested)
 closes the "real subprocess framing and cancellation" gap above at the
@@ -896,41 +902,18 @@ state on failure and exact next-request context after rewind. This is evidence o
 scripted orchestration, not live backend behavior, persistence, prompt-override
 semantics or presentation cancellation. Those obligations keep their own statuses.
 
-Step 8 (2026-09-25): the shared contract gate now checks coverage declarations
-against the registry and runs eleven isolated behavioral mutations (see
-`scripts/mutations/manifest.json`). Each mutation names its owning decision and
-an exact registered test. A passing baseline is required; only that test's actual
-runtime failure counts as detection. Compiler failures, skipped/missing/different
-tests, stale patches and surviving mutants fail the gate. `test_mutation_outcome.sh`
-exercises the outcome checker with error, edge and nominal reports. IDENTITY-001
-now registers the real generation lifecycle as well as domain tests. ACCEPTANCE-001
-provides the composed story requirement. Domain, request, orchestration and live
-coverage are distinguished in `phase0-acceptance.md`; subprocess and persistence
-obligations remain open. These checks cannot stop an intentional rewrite of both
-contracts and assertions, so contract changes still require review.
+The shared gate checks registered-test presence, coverage declarations,
+architecture boundaries and all 45 handwritten mutations in
+`scripts/mutations/manifest.json`. Every mutation targets an actual registered
+behavioral test and any required assertion message. A passing baseline is required;
+stale patches, compiler failures, skipped/missing tests, unintended failures and
+survivors fail the gate. `test_mutation_outcome.sh` tests that outcome checker.
+Domain-only automated mutation testing remains separately required by TESTING-001.
 
-Codex adapter step 6 (2026-09-28) adds seven mutations, for eighteen total:
-ineligible messages, missing completion, conflicting terminals (BACKENDS-001),
-shared and peer schema adaptation leakage (ARCH-003), and candidate and diagnostic
-loss on application-visible timeout (BACKENDS-001). Each new mutant requires its
-specific assertion message in addition to the exact test and exit status, so a
-fixture/setup panic cannot count. Protocol tests check cleanup before rejection.
-Optional `CYOA_MUTATION_EVIDENCE_DIR` retains baseline/mutant/restored logs.
-These are offline adapter protections, not additional live-backend evidence.
-
-Claude adapter step 7 (2026-10-02) adds eleven mutations, for twenty-nine total,
-each bound to an exact registered test and a specific assertion message:
-preview forwarding from an uncorrelated block, block indices shared across
-messages (STREAM-001); ignoring `is_error`, accepting a stream with no result,
-accepting a duplicate result, a result overriding a nonzero exit, accepting
-non-subscription auth, and discarding candidate or diagnostic evidence on an
-application-visible timeout (BACKENDS-001); re-serializing `structured_output`
-(TEXT-001); and leaking the advisor suppression into shared instructions
-(ARCH-003). The first run of the last mutant **survived**: its test inspected only
-the world request while the patched line builds turn instructions, so the unit test
-now also covers the cast request and the composed acceptance test checks every
-request the child receives. All existing mutations remain; the patch for the Claude
-schema adapter still applies. Offline protections, not live-backend evidence.
+These are offline regression protections, not additional live-backend observations.
+Optional `CYOA_MUTATION_EVIDENCE_DIR` retains baseline, mutant and restored logs.
+Development traces and dated counts belong in the linked review records; current
+counts and targeted assertions belong in the manifest and registry.
 
 Review repair R4 (2026-09-25): transport diagnostics belong to
 `cyoa-application::diagnostics`, not domain text. Invalid outline/cast/turn responses

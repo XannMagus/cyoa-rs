@@ -1,7 +1,7 @@
 # Iso-functional application cleanup
 
 User approval: 2026-11-03, after review of
-[the concrete plan](../../docs/plans/iso-functional-cleanup.md).
+[the concrete plan](https://github.com/XannMagus/cyoa-rs/blob/b7c15be3dd933f5e2b5f829dca34f31a58c73b37/docs/plans/iso-functional-cleanup.md).
 Scope: existing CLI/REPL behavior, reusable application policy, no new gameplay.
 The working tree also contains earlier planning documents; this cleanup does not
 implement their deferred features.

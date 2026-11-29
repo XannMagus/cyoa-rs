@@ -78,7 +78,7 @@ arbitrary future model fidelity.
 ## Gate
 
 `bash scripts/check_contracts.sh` passed after the documentation updates
-([log](contracts.log)), with pinned cargo-mutants 27.1.0 / cargo-nextest 0.9.132
+(the original log is not present in this checkout), with pinned cargo-mutants 27.1.0 / cargo-nextest 0.9.132
 (domain sweep: 176 mutants, 98 caught, 78 unviable). Registry and coverage states
 are unchanged.
 

@@ -28,7 +28,8 @@ behavioral decisions or verification claims.
 | [0013](0013-supervised-storage-and-autosave.md) | Supervised storage and autosave coordination | PRODUCT-001, STREAM-001, ARCH-001 |
 | [0014](0014-independent-test-evidence.md) | Independent expectations and domain mutation scrutiny | TESTING-001, ACCEPTANCE-001, TOOLING-001 |
 
-Build order and product scope remain in [PLAN.md](../../PLAN.md#build-order).
+Current architecture is in [PLAN.md](../../PLAN.md); feature scope and sequencing
+are in the [roadmap](../plans/mvp-and-roadmap.md).
 Backend observations remain in the [Claude](../../reference/01-claude-cli.md) and
 [Codex](../../reference/02-codex-cli.md) references. Dated implementation evidence
 remains in [decision history](../decisions/history.md) and the linked reviews.

@@ -1,42 +1,41 @@
 # REPL MVP and future roleplay roadmap
 
-**Subsequent correction:** the working headless REPL is already the lean MVP.
-The [iso-functional cleanup](iso-functional-cleanup.md) is complete. The
-enhancements listed below remain roadmap material rather than prerequisites for
-declaring an MVP, including basic stats/OOC additions.
+The working Linux REPL is the lean MVP. The application ownership cleanup is
+complete. No next feature has been selected. The
+[accepted product decisions](../decisions/2026-10-30-roleplay-and-session.md)
+preserve the requirements below without authorizing implementation. Deferred
+requirements remain requirements for their future feature, not MVP prerequisites.
 
-Scope decision, 2026-11-02. This is the current scope split, superseding earlier
-documents that describe every agreed roleplay feature as required for MVP.
-The [full decision record](../decisions/2026-10-30-roleplay-and-session.md) retains
-the detailed requirements. **Deferred means preserved for future work, not removed
-or weakened.** No feature implementation is claimed or authorized by this record.
+## Implemented MVP
 
-## MVP: a convenient playable REPL
+- Brief → outline review/edit → cast selection → story play, with free-form input
+  and suggested actions. A vague brief is sufficient; no interview is required.
+- Two co-equal inference CLIs, bounded narrative previews, cancellation and
+  explicit retry. Failed or cancelled generation cannot change accepted state.
+- Local autosave, save-copy, load/list/inspect, explicit restore limits and backup
+  recovery. Rewind truncates the accepted linear turn log; subsequent generation
+  may vary. There is no retained branch tree or exact-replay cache.
+- Application-owned canonical state and save policy behind shared commands/views;
+  infrastructure owns execution and storage, presentation owns terminal interaction.
 
-- Existing brief -> world review -> cast selection -> play, free-form actions and
-  suggestions, both co-equal inference backends, save/load, cancellation and explicit
-  retry. A vague brief is enough; no mandatory interview.
-- Application/presentation separation sufficient for the shared use cases and
-  REPL; preserve existing storage, identity and cancellation guarantees.
-- Explicit generic typed stats and basic AI-managed rules/bookkeeping. No engine
-  enforcing the rules or generic scripting runtime.
-- Character-limited narration, separate narrator/player-facing memory and OOC
-  questions. Preserve the agreed explicit `/ooc`/`hrp` intent, no time advance,
-  attemptability/character-justified likelihood guidance and separate explicit
-  decision before any offered action is performed.
-- Concise initial character descriptions and optional macro-level questions;
-  no requirement for bespoke creation or mutually exclusive candidate groups.
-- Straightforward rewind restoring recorded fictional state. After rewind, new
-  generation can vary. Retained branches, outcome caches and selective causal
-  replay are not needed to call the MVP complete.
-- REPL interaction and help sufficient to use these capabilities conveniently.
-  Advanced editing gets its own authority specification before it is exposed;
-  do not build an unrestricted editor just to satisfy the word REPL.
+Current guarantees and coverage live in the [contracts](../decisions/README.md),
+not in future proposals.
 
-Narrator knowledge discipline is required; a formal fact/belief graph is deferred.
-Keep machine validation honest: structural bookkeeping checks do not prove the AI's
-arithmetic, adjudication or spoiler avoidance correct. Existing implemented
-contracts/tests remain mandatory; this scope split is not permission to weaken them.
+## Deferred REPL enhancements
+
+These capabilities are not yet implemented and have no selected order:
+
+- Generic typed stats and AI-managed rules/bookkeeping, without an engine-enforced
+  rules language or generic scripting runtime.
+- Character-limited narration, distinct narrator/player-facing memory and explicit
+  `/ooc`/`/hrp` questions. OOC must not advance time or perform an offered action;
+  likelihood guidance must respect the character's knowledge.
+- Concise candidate disclosure and optional macro-level character questions.
+- Line editing, history, completion and further discoverability/help improvements.
+  Advanced editing needs a specified authority and history policy before exposure.
+
+Structural validation cannot prove narrator arithmetic, adjudication or spoiler
+avoidance correct. Evaluate those limits without claiming mechanical guarantees.
 
 ## Future roadmap: requirements remain intact
 
@@ -57,5 +56,5 @@ contracts/tests remain mandatory; this scope split is not permission to weaken t
 The full [technical proposal](2026-11-02-technical-contract.md) and
 [slice plan](2026-11-02-implementation-plan.md) remain design material for this
 roadmap. They are not an all-or-nothing MVP work order. Update the implementation
-sequence to select the MVP subset before starting feature work. No inference that
+sequence around a selected issue before starting feature work. No inference that
 future requirements are cancelled simply because their implementation is deferred.

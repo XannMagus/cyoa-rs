@@ -8,8 +8,13 @@ Python by Kovid Goyal:
 - `src/calibre/ai/structured.py` — same license/author
 - `src/calibre/gui2/cyoa/epub.py` — same license/author
 
-The prompt text, JSON schema field descriptions, and the story-state merge
-algorithm in this project are ported from those files, in places verbatim.
+The core prompt text, JSON schema field descriptions, style tables and story-state
+merge algorithm derive from those files, in places verbatim. The loaded prompts
+also include project adaptations for active cast limits and zero NPCs, schema field
+order, chapter retitling and an opening identity review. Original captures remain
+under `reference/`; loaded defaults live under
+`cyoa-infrastructure/src/generation/defaults/`. Backend compatibility instructions
+are isolated in each backend adapter.
 That makes this project a derivative work, so it is licensed **GPL-3.0**, the
 same as calibre — see `LICENSE`.
 

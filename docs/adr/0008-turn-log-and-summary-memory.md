@@ -8,7 +8,6 @@ than replaying old deltas. The last supplied title within a chapter is effective
 deliberately extending Calibre's first-turn-only title rule and allowing rewind to
 restore the earlier title.
 
-Rationale: [memory model](../../PLAN.md#the-memory-model-the-whole-point-of-the-design)
-and [derived state](../../PLAN.md#derived-state-makes-rewind-trivial).
+Rationale: [engine memory and derived-state notes](../../reference/00-engine-notes.md).
 Contract: [CHAPTER-001](../decisions/README.md#chapter-001-later-turns-can-retitle-a-chapter).
 Save authority: [validation and history](../plans/phase2-persistence.md#validation-and-history-authority).

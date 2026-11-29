@@ -1,24 +1,15 @@
 # Technical refinement: shared adventure contract
 
-**Current scope authority:** [REPL MVP and future roadmap](mvp-and-roadmap.md).
-This full contract preserves advanced future capabilities. It does not require
-implementing the entire model for MVP. Selective causal replay is deferred, not
-discarded; its richer accepted behavior remains the future target.
-
-**MVP scope update:** the [lean-MVP clarification](../decisions/2026-10-30-roleplay-and-session.md)
-supersedes selective causal replay below. Do not implement consequence-dependency
-graphs, engine-enforced partial invalidation or a dedicated prose rewrite workflow.
-Same action/settings reuses recorded state; changed settings allow a new generated
-continuation guided to preserve established mechanical results. Other sections
-remain proposals awaiting broader scope review, not an instruction to build them all.
+**Scope:** Future design material for deferred capabilities. The existing REPL is
+already the lean MVP; this proposal is not the selected next implementation slice.
+Review it against the [current roadmap](mvp-and-roadmap.md) and accepted decisions
+before using it.
 
 Status: **proposed for review**, 2026-11-02. Design/documentation only; none of the
-new types or tests below is claimed implemented or compiler-verified. This refines
-the [earlier proposal](2026-10-30-domain-application-contract.md) using the
+new types or tests below is claimed implemented or compiler-verified. This uses the
 [accepted decisions and November 2 clarifications](../decisions/2026-10-30-roleplay-and-session.md).
-Where they differ, explicit user decisions govern. The earlier proposal is no
-longer a list of unanswered product questions. See the
-[implementation plan and contract audit](2026-11-02-implementation-plan.md).
+Where they differ, explicit user decisions govern. See the
+[feature slice proposal](2026-11-02-implementation-plan.md).
 
 ## 1. Interface and ownership
 
@@ -36,8 +27,7 @@ accepted canonical changes are distinct from durable acknowledgement. Terminal
 output draining/restoration remains a presentation responsibility.
 
 Preserve existing domain operations until a specified successor operation replaces
-their responsibility; additive application use cases are appropriate. Do not
-preserve two canonical controllers as the migration's permanent architecture.
+their responsibility; additive application use cases are appropriate. Keep a single canonical session when introducing new feature state.
 
 ## 2. Identity, setup and persistent state
 
@@ -234,7 +224,7 @@ non-MVP chatbot role that produces a brief; no current command for it is require
 `HistoryTree` stores immutable accepted nodes with a single parent (root excepted).
 Each action owns its resolved passage and a sequence of automatic consequence
 nodes (death search decisions, successor handoff/end). The active cursor selects
-one linear ancestral path. There are no merges between histories in this MVP.
+one linear ancestral path. This proposal has no merges between histories.
 Nodes are immutable; cursor movement and branch creation are atomic aggregate
 operations. A sibling's knowledge/sheets never enter current context.
 

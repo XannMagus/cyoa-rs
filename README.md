@@ -1,6 +1,6 @@
 # cyoa-rs
 
-A standalone Rust TUI port of calibre's "Create your own adventure" (CYOA)
+A standalone Rust REPL port of calibre's "Create your own adventure" (CYOA)
 game — an LLM-driven choose-your-own-adventure engine — driven by a CLI coding
 agent's headless mode as the inference backend, so generation rides an existing
 subscription instead of metered API credits. **Two backends are co-equal, not
@@ -16,7 +16,7 @@ prompt/schema reference content. No calibre checkout is needed.
 ## Status
 
 **Phases 0–2 provide a playable REPL MVP, and the
-[iso-functional architecture cleanup](docs/plans/iso-functional-cleanup.md) is complete.**
+[iso-functional architecture cleanup](reviews/2026-11-03-iso-functional-cleanup/README.md) is complete.**
 The reusable application library drives CLI/REPL behavior through shared session policy.
 TUI and advanced roleplay features remain on the
 [future roadmap](docs/plans/mvp-and-roadmap.md); they are not prerequisites for
@@ -24,7 +24,7 @@ calling the existing product an MVP.
 
 - Phase 0, the scripted engine:
   [acceptance](docs/decisions/phase0-acceptance.md).
-- Phase 1, the [real CLI backends and headless play](docs/plans/phase1-headless-backends.md).
+- Phase 1, real CLI backends and headless play.
   - Both co-equal backends have frozen protocol profiles, real-child fixture
     tests, persistent adapter mutations and passed live gates. The live headless
     gates ran on 2026-10-02 for Codex 0.159.3
@@ -250,18 +250,33 @@ See [scope and limitations](docs/testing/domain-mutations.md) and the
 
 The phase-by-phase status is in [Status](#status) above.
 
+## Calibre provenance and project direction
+
+The core story-generation prompts, schema descriptions, style tables and memory/merge
+model derive from Kovid Goyal's Calibre CYOA. They are adapted, not all unchanged:
+cast ranges and zero-NPC handling follow active limits, continuing turns may retitle
+chapters, field-order guidance supports previews, and a project-specific opening
+identity review preserves namesakes and stable IDs (PROMPTS-001). Backend-local
+compatibility instructions stay separate from those shared prompts (ARCH-003).
+
+The style-table capture and loaded style table currently match. Original captures
+live under `reference/`; the loaded defaults are under
+`cyoa-infrastructure/src/generation/defaults/`. [NOTICE.md](NOTICE.md) records
+attribution. Native structured output, Rust domain invariants, session ownership,
+CLI adapters and persistence are this project's implementation, with deliberate
+behavioral differences documented in the contracts.
+
 ## Where to start
 
 [GLOSSARY.md](GLOSSARY.md) defines the adventure's domain vocabulary. The
 [ADR index](docs/adr/README.md) collects established decision rationale and maps
 it to the authoritative project contracts, including their remaining obligations.
 
-1. Read `PLAN.md` in full. It has the architecture, the reasoning behind
-   every non-obvious decision, the build order, and a ranked list of the
-   risky parts. Phases 0–2 and the application-library cleanup are complete.
+1. Read `PLAN.md` in full for the current architecture and the reasoning behind
+   its boundaries. Phases 0–2 and the application-library cleanup are complete.
    Consult the current status and roadmap before choosing another milestone.
-   If TUI work is selected, the original Phase 3 slice is its play screen over
-   an existing save, using the credential-free demo for iteration.
+   New work starts from a scoped issue and focused branch; see
+   [the contribution workflow](docs/agents/issue-tracker.md).
 2. `reference/00-engine-notes.md` — the game logic (schemas, the delta-merge
    rules, validation, chapter/rewind logic) in dense reference form.
 3. `reference/01-claude-cli.md` and `reference/02-codex-cli.md` — the exact
@@ -272,12 +287,9 @@ it to the authoritative project contracts, including their remaining obligations
    can finish verifying the *other* one this session, do — see PLAN.md's
    "Backend parity and cross-agent handoff".
 4. `reference/prompts.toml`, `reference/styles.toml`, `reference/schema_docs.toml`
-   — every prompt string, style-table entry, and schema field description,
-   copied verbatim from calibre. **Read the warning comment at the top of
-   `prompts.toml` before using it** — it's the honest source text, not a
-   ready-to-load config; it still contains JSON-formatting instructions from
-   calibre's provider-agnostic prompt path that must be stripped for
-   `--json-schema` use (see `01-claude-cli.md`'s "Gotcha" section for why).
+   — original Calibre text captures with template placeholders. They are source
+   references, not the loaded configuration. The bundled defaults incorporate
+   the adaptations described above; arbitrary public overrides remain unavailable.
 5. `reference/calibre/` — **temporary** copies of the three calibre Python
    files this is ported from (`cyoa.py`, `structured.py`, `epub.py`). Kept
    around so you can check an edge case against the original without cloning
@@ -301,5 +313,4 @@ it to the authoritative project contracts, including their remaining obligations
 
 **GPL-3.0** — see `LICENSE` and `NOTICE.md`. This is a derivative of GPLv3
 code (calibre's CYOA feature, © Kovid Goyal), not a choice made freely for
-this project; see `NOTICE.md` for why, and PLAN.md's "Licensing" section if
-you're ever tempted to relicense it.
+this project; see `NOTICE.md` for attribution and provenance.

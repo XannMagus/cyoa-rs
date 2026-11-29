@@ -1,8 +1,8 @@
-# Remaining Phase 0 acceptance sequence
+# Phase 0 acceptance design and evidence
 
-This sequence is complete through `3dfce38`. Continue with the
-[Phase 1 implementation plan](../plans/phase1-headless-backends.md); retain the
-tests and mutation gate described here throughout that work.
+This sequence is complete through `3dfce38`. It explains the acceptance coverage
+and mutation strategy retained by the current contract gate. Current product
+status is in [README.md](../../README.md); this is not a work queue.
 
 User-approved order: steps 1–3 repaired generation boundaries; step 4 introduces
 validated configuration. Each subsequent step is its own commit with implementation,

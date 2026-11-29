@@ -7,7 +7,8 @@ transcripts for the 2026-09-25 refresh are in
 
 ## Supported profile (CLI 2.1.286, 2026-10-02)
 
-Frozen for the `ClaudeCliBackend` slice ([plan](../docs/plans/phase1-claude-adapter.md)).
+Supported by the implemented `ClaudeCliBackend`; see its
+[adapter acceptance evidence](../reviews/2026-10-02-claude-step8/README.md).
 Every statement here was observed in [`reviews/2026-10-02-claude-step1/`](../reviews/2026-10-02-claude-step1/README.md)
 (subscription auth, `authMethod: claude.ai`, no `ANTHROPIC_*` variables in the child
 environment); anything not observed is listed under "Not established" below, and the

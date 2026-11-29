@@ -62,7 +62,7 @@ eighteen isolated behavioral mutations. Formatting and warnings-denied Clippy
 also pass. This is green coverage of unchanged production code plus an opt-in
 observational harness, not a claimed red/green production implementation cycle.
 
-The [Claude handoff](../../docs/plans/phase1-claude-adapter-handoff.md) specifies
+The [Claude handoff](https://github.com/XannMagus/cyoa-rs/blob/b7c15be3dd933f5e2b5f829dca34f31a58c73b37/docs/plans/phase1-claude-adapter-handoff.md) specifies
 peer-owned schema/invocation changes, StructuredOutput block correlation,
 `is_error` precedence, exact embedded-payload extraction and separate fixture/live
 gates. Claude has not been run this session. Neither this harness nor the earlier

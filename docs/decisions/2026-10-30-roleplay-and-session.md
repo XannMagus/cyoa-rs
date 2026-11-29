@@ -1,17 +1,17 @@
 # Accepted session architecture and roleplay direction
 
-Follow-up: [source capability inventory and remaining design decisions](../plans/2026-10-30-capability-inventory.md).
-Next step: [domain/application contract proposal](../plans/2026-10-30-domain-application-contract.md),
-written for review and not yet accepted as an implementation contract.
-Technical follow-up: [November 2 refinement](../plans/2026-11-02-technical-contract.md)
+Technical proposals: [November 2 refinement](../plans/2026-11-02-technical-contract.md)
 and [implementation plan with contract audit](../plans/2026-11-02-implementation-plan.md).
 These remain proposals; their technical recommendations are not additional user
 decisions simply because they are linked here.
 
-Explicit user decisions from the 2026-10-30 interview, Q1–Q25. Accepted direction;
-implementation pending. The detailed use-case specification was authorized but
-explicitly deferred. The interview did not authorize starting implementation.
-Existing required regressions remain intact; this document claims no new enforcement.
+These accepted product requirements describe the project's direction. The
+application ownership and execution-boundary changes are implemented. Expanded
+roleplay features remain deferred, and the technical proposals linked above are
+not approved implementation contracts. The working REPL is already the MVP; no
+new feature slice is selected. Existing regressions remain authoritative.
+
+The sections below state the current decisions. Git retains earlier formulations.
 
 ## Architecture and sequence (Q1–Q7)
 
@@ -22,8 +22,8 @@ Existing required regressions remain intact; this document claims no new enforce
   the TUI. A future GUI should reuse the same application capabilities.
 - Application owns canonical session state, admission, acceptance, autosave and
   recovery policy. Domain owns business-facing ports; infrastructure owns execution
-  resources; presentation handles interaction and terminal concerns. The October 17
-  ownership direction stands; concrete interfaces and migration slices await review.
+  resources; presentation handles interaction and terminal concerns. The ownership
+  boundaries are implemented; future feature interfaces require their own review.
   A single `AdventureSession` type is a proposal, not a required API shape.
 - Commands/queries represent product use cases. A new use case may justify adding
   a command/query composing existing capabilities without removing justified older
@@ -230,32 +230,18 @@ This supersedes technical proposal C4's blanket new-branch generation rule.
 Concrete causal evidence and selective-replay validation remain technical design
 work; no claim that the MVP engine already enforces these distinctions.
 
-## Lean MVP clarification
+## MVP and future requirements
 
-Following the comparison with Calibre, the user requested a lean MVP rather than
-engine-enforced selective causal replay. This supersedes the preceding clarification
-as an MVP implementation guarantee: restore complete recorded state on rewind;
-replay recorded results for the same action with unchanged settings; changed
-settings permit a newly generated continuation with instructions to preserve
-established mechanical results where appropriate. That preservation is AI guidance,
-not a mechanically proven causal invariant. Defer dependency graphs, automatic
-causal invalidation and a dedicated prose-only regeneration workflow.
+The existing playable REPL and completed ownership cleanup are the lean MVP.
+Stats, OOC, succession, richer setup, retained branches/replay, formal knowledge
+records, TUI/GUI and export are deferred capabilities. Their agreed requirements
+remain intact; none is silently cancelled or a prerequisite for the current MVP.
+The [roadmap](../plans/mvp-and-roadmap.md) separates implemented behavior from
+those future capabilities.
 
-Other previously agreed capabilities have not individually been removed by this
-scope instruction. Their priority/deferment needs an explicit scope agreement;
-do not silently discard succession, stats or OOC behavior under the word "lean".
-
-## Confirmed MVP versus future roadmap
-
-The user confirmed preserving sophisticated requirements intact for the future,
-outside the lean MVP, and excluded everything beyond REPL from MVP. The
-[scope split](../plans/mvp-and-roadmap.md) records the accepted lean feature set
-and deferred features, including succession, retained branches/replay, richer
-character creation/variants, formal fact/belief records and all later presentations
-and export. This supersedes earlier wording requiring those features for MVP.
-The sophisticated selective-replay clarification remains the future requirement;
-the simpler intermediate replay proposal is not a replacement future specification.
-Current MVP requires no replay cache. Existing implemented guarantees stay intact.
+The selective-replay requirement above remains the future target. The current
+engine has no replay cache or causal invalidation graph. AI guidance to preserve
+results is not a substitute for that future requirement.
 
 ## Contract impact and unresolved design (after scope split)
 
@@ -265,8 +251,8 @@ New roleplay capabilities extend PRODUCT-001. Preserve and explicitly reconcile
 STATE-001 selection ownership, IDENTITY-001/002, LIMITS-001 and ACCEPTANCE-001
 with the extended lifecycle; do not weaken tests opportunistically.
 
-Still pending: the use-case and domain/application contract proposal, concrete
-ports/state structures, stats/knowledge/off-screen memory representation,
+Still pending for future features: reviewed use-case and domain/application
+contracts, expanded ports/state structures, stats/knowledge/off-screen memory representation,
 context retention limits, succession attempt details, replay precision, save-format
 transition, cancellation/failure boundaries and actual domain/boundary/orchestration
 tests and mutations. The follow-up decisions above settle product-level time,
