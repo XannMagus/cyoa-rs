@@ -7,7 +7,8 @@ Use the `gh` CLI from this clone.
 
 New work is documented through an issue and a pull request, including work by the
 sole contributor. Issues define the intended change; pull requests review its
-implementation and evidence.
+implementation and evidence. Read-only questions and local audits do not need an
+issue by themselves; create one when selecting follow-up work for implementation.
 
 1. Start with an issue stating the problem, scope, acceptance criteria and relevant
    contract IDs. Separate accepted product requirements from proposed technical
