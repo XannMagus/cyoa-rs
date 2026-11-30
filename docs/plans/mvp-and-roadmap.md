@@ -58,3 +58,26 @@ The full [technical proposal](2026-11-02-technical-contract.md) and
 roadmap. They are not an all-or-nothing MVP work order. Update the implementation
 sequence around a selected issue before starting feature work. No inference that
 future requirements are cancelled simply because their implementation is deferred.
+
+## Prompt evolution and licensing
+
+Keep GPL-3.0-only and Calibre attribution. Relicensing is not a current priority.
+Revisit inherited prompts when a selected feature needs different behavior, rather
+than rewriting them solely to change licenses.
+
+Review cast instructions that still emphasize image-ready descriptions despite
+images being disabled, passage-length/style defaults, and repeated memory/identity
+instructions across prompts and schema descriptions. Scope changes against the
+accepted requirements before evaluating newly authored alternatives. Include the
+hard-coded quick-action prose in `generation/templates/rendering.rs`, loaded
+TOML, embedded starter briefs and expected request snapshots in that review.
+Preserve domain guarantees and meaningful regression assertions; updated wording
+alone establishes neither better fiction nor legal independence.
+
+Original prompt/style/schema captures remain under `reference/`, and loaded
+configuration under `cyoa-infrastructure/src/generation/defaults/`. Any future
+relicensing assessment must consider retained prose and source-informed core
+implementations separately; matching behavior alone does not settle derivation.
+The `option-ext` dependency is retained with its MPL notice in
+[NOTICE.md](../../NOTICE.md#option-ext-020); distribution packaging must carry the
+relevant notices and source-access information.
