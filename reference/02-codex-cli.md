@@ -23,6 +23,30 @@ acceptance, shared/peer schema isolation and failure evidence. The gate retains
 all eleven prior mutations ([record](../reviews/2026-09-28-codex-step6/README.md)).
 That step added no authenticated observations; step 7 below supplies the live gate.
 
+## Confirmed: outline smoke on 0.160.0, 2026-10-05
+
+The subsequent review-repair smoke also passed on 0.160.0 through the repaired
+codec, accepting “The Bell Beneath the Tide” in 46,340 ms. One emission matched
+the candidate exactly; stderr was empty; reported input/cached/output counts
+were 14,443/0/831. No model override, observed model or cost. See the
+[repair captures](../reviews/2026-10-05-repository-review/repairs.md#live-codex-verification).
+This is another outline smoke only. Duplicate-control rejection is separately
+tested with synthetic children; no claim that the live CLI emitted duplicates.
+
+The repository review ran the existing `codex_adapter_smoke` example through the
+actual adapter, bundled outline request and domain mapping. Installed CLI:
+`codex-cli 0.160.0`. Subscription preflight passed; no model override was supplied.
+The approved run accepted “The Harbour Without a Bell” in 53,476 ms, with exactly
+one complete emission byte-equal to the candidate, empty stderr, input tokens
+14,445, cached input 0 and output 795. No observed model or cost was reported.
+[Command, captures and review](../reviews/2026-10-05-repository-review/README.md#fresh-live-backend-evidence).
+
+An initial outer-sandbox attempt failed before generation during app-server
+initialization with a read-only-filesystem error; it is retained separately.
+This confirms this one outline path on 0.160.0, not full story/headless acceptance
+on that version. Tool/global instruction isolation, model overrides, cancellation
+and rate-limit questions retain their prior scope. Claude was not run live.
+
 ## Confirmed: shipped live headless gate, 0.159.3, 2026-10-02
 
 The actual `cyoa play --headless --backend codex` command passed Phase 1 item 9
@@ -210,6 +234,11 @@ Implemented protocol rules:
 6. Reject malformed required event fields, invalid protocol UTF-8/JSON and
    truncated JSON records. Accept a complete final JSON record without newline,
    and CRLF framing without changing retained transcript or decoded payload bytes.
+   Reject duplicate decoded keys (even equal values) in the record and immediate
+   `item`, `error` and `usage` objects before interpreting any control fields.
+   Unknown nested metadata and the model-authored `item.text` string remain
+   outside this check. This repair has synthetic real-child evidence, not a new
+   observed vendor failure convention.
 7. Usage is optional telemetry, never the payload authority. Missing means unknown;
    explicit zero means zero. Map total/cached input through existing
    normalize_input_tokens (cached greater than total becomes unknown). Keep output
@@ -229,7 +258,8 @@ transcript is an explicit unsupported-profile example despite its CLI exit 0.
 - Full account/global instruction, skill/plugin/MCP and tool isolation is **not
   verified**. The byte-limit canary covers local AGENTS.md only. Read-only does
   not disable reads/tools; rejecting their events cannot prevent earlier effects.
-- CLI versions beyond the exercised 0.157.1/0.159.3 runs, explicit model choices, longer/different-mode streaming,
+- CLI versions beyond the exercised 0.157.1/0.159.3 runs and the narrow 0.160.0
+  outline smoke above, explicit model choices, longer/different-mode streaming,
   recovery after error notices and a reliable discriminator among multiple agent
   messages remain outside this profile until independently exercised.
 - Rate-limit/unsatisfiable-schema/sandbox-denial outcomes and failure/cancellation

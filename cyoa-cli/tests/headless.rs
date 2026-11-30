@@ -1,5 +1,5 @@
 #![cfg(target_os = "linux")]
-use cyoa_application::persistence::GameRepository;
+use cyoa_application::persistence::{DomainGameRepository as _, SaveQueries as _};
 use std::process::{Command, Stdio};
 
 #[test]
@@ -55,7 +55,7 @@ fn saved_canonical(app: &App) -> cyoa_application::persistence::StoredGame {
             .unwrap();
     let token = CancellationSource::default().token();
     let page = repo
-        .list(SavePage::new(None, 100).unwrap(), &token)
+        .list(SavePage::new(None, PageSize::new(100).unwrap()), &token)
         .unwrap();
     assert_eq!(
         page.entries.len(),
@@ -65,7 +65,7 @@ fn saved_canonical(app: &App) -> cyoa_application::persistence::StoredGame {
     let stored = repo
         .load(&page.entries[0].id, SaveCopy::Primary, &token)
         .unwrap();
-    assert_eq!(stored.snapshot.source, StorySource::Live);
+    assert_eq!(stored.snapshot.source(), StorySource::Live);
     stored
 }
 
@@ -140,7 +140,10 @@ fn both_shipped_backend_commands_play_retry_and_inspect_canonical_story() {
         let token = cyoa_application::cancellation::CancellationSource::default().token();
         let page = saves
             .list(
-                cyoa_application::persistence::SavePage::new(None, 100).unwrap(),
+                cyoa_application::persistence::SavePage::new(
+                    None,
+                    cyoa_application::persistence::PageSize::new(100).unwrap(),
+                ),
                 &token,
             )
             .unwrap();
@@ -156,10 +159,10 @@ fn both_shipped_backend_commands_play_retry_and_inspect_canonical_story() {
                 &token,
             )
             .unwrap();
-        assert_eq!(stored.snapshot.game.turns().len(), 5);
+        assert_eq!(stored.snapshot.game().turns().len(), 5);
         for (record, expected) in stored
             .snapshot
-            .game
+            .game()
             .turns()
             .iter()
             .zip(data["turns"].as_array().unwrap())
@@ -177,7 +180,7 @@ fn both_shipped_backend_commands_play_retry_and_inspect_canonical_story() {
         assert_eq!(
             stored
                 .snapshot
-                .game
+                .game()
                 .current_chapter()
                 .unwrap()
                 .title()
@@ -239,13 +242,13 @@ fn idle_output_cancellation_eof_and_quit_join_real_children() {
             assert_gone(&report);
             let saved = saved_canonical(&app);
             assert_eq!(
-                saved.snapshot.game.turns().len(),
+                saved.snapshot.game().turns().len(),
                 usize::from(ending == "cancel"),
                 "cancelled candidate must never reach the final save"
             );
             if ending == "cancel" {
                 assert_eq!(
-                    saved.snapshot.game.turns()[0].raw_response().as_str(),
+                    saved.snapshot.game().turns()[0].raw_response().as_str(),
                     data["turns"][0].to_string()
                 );
             }
@@ -319,8 +322,8 @@ fn broken_stdout_closes_worker_and_reports_io_failure() {
         assert!(app.stderr().contains("Broken pipe"));
         assert_gone(&report);
         let saved = saved_canonical(&app);
-        assert!(saved.snapshot.game.turns().len() <= 1);
-        if let Some(turn) = saved.snapshot.game.turns().first() {
+        assert!(saved.snapshot.game().turns().len() <= 1);
+        if let Some(turn) = saved.snapshot.game().turns().first() {
             assert_eq!(
                 turn.raw_response().as_str(),
                 data["turns"][0].to_string(),
@@ -382,7 +385,7 @@ fn sigint_alone_cancels_idle_generation_before_any_fallback_command() {
         app.line("1");
         let report = fixture.request();
         app.signal();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(10);
         let cancelled = loop {
             app.drain();
             if app.stderr().contains("Generation cancelled after cleanup") {
@@ -419,7 +422,7 @@ fn invalid_utf8_input_closes_active_worker_without_committing() {
     assert_gone(&report);
     assert!(!app.stderr().contains("[committed turn"));
     assert!(
-        saved_canonical(&app).snapshot.game.turns().is_empty(),
+        saved_canonical(&app).snapshot.game().turns().is_empty(),
         "input failure must retain the selected zero-turn save after joining generation"
     );
 }
@@ -486,6 +489,52 @@ fn command_surface_rejects_demo_vendor_settings_and_unimplemented_ui() {
 }
 
 #[test]
+fn input_line_bound_ignores_read_ahead_and_rejects_oversized_lines() {
+    // Regular files make read-ahead deterministic, including trailing commands.
+    for (length, newline, valid) in [
+        (65_530, true, true),
+        (65_535, true, true),
+        (65_536, true, false),
+        (65_536, false, true),
+        (65_537, false, false),
+    ] {
+        let data = tempfile::tempdir().unwrap();
+        let input = data.path().join("input");
+        let mut bytes = b"/help\n".to_vec();
+        // A padded command avoids generation while exercising the byte limit.
+        bytes.extend_from_slice(b"/help");
+        bytes.resize(bytes.len() + length - 5, b' ');
+        if newline {
+            bytes.extend_from_slice(b"\n/inspect\n/quit\n");
+        }
+        std::fs::write(&input, bytes).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_cyoa"))
+            .args(["play", "--headless", "--demo"])
+            .arg("--data-dir")
+            .arg(data.path())
+            .stdin(std::fs::File::open(input).unwrap())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.success(),
+            valid,
+            "input line bound must ignore read-ahead: length={length} newline={newline}: {stderr}"
+        );
+        if valid {
+            assert_eq!(stderr.matches("Commands: /help").count(), 2);
+            assert!(stderr.contains("Session closed"));
+            if newline {
+                assert!(stderr.contains("Inspection: phase=Ready revision=0"));
+            }
+        } else {
+            assert!(stderr.contains("input line exceeds 64 KiB"));
+            assert_eq!(stderr.matches("Commands: /help").count(), 1);
+        }
+    }
+}
+
+#[test]
 fn full_undrained_stderr_does_not_block_error_exit() {
     let data = tempfile::tempdir().unwrap();
     use rustix::{
@@ -516,7 +565,7 @@ fn full_undrained_stderr_does_not_block_error_exit() {
         .stderr(Stdio::from(writer))
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(10);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break Some(status);

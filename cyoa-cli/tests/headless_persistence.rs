@@ -11,20 +11,23 @@ use std::{
 use support::*;
 fn snapshot(source: StorySource) -> SaveSnapshot {
     let id = SaveId::new("harbour-0123456789abcdef0123456789abcdef").unwrap();
-    let mut snapshot = codec::decode(
+    let snapshot = codec::decode(
         include_bytes!("../../cyoa-infrastructure/tests/fixtures/saves/v1-minimal.json"),
         &id,
         SaveCopy::Primary,
     )
     .unwrap()
     .snapshot;
-    snapshot.source = source;
-    snapshot
+    SaveSnapshot::new(snapshot.into_game(), source).unwrap()
 }
 fn create(root: &Path, snapshot: SaveSnapshot) -> SaveReceipt {
     LocalRepository::new(root.into())
         .unwrap()
-        .create(snapshot, &CancellationSource::default().token())
+        .create(
+            snapshot,
+            &PreparedWriteEvidence::default(),
+            &CancellationSource::default().token(),
+        )
         .unwrap()
 }
 fn path(root: &Path, id: &SaveId) -> std::path::PathBuf {
@@ -145,7 +148,7 @@ fn zero_turn_resume_waits_for_explicit_opening_and_rewind_persists_before_next_r
         SaveCopy::Primary,
     )
     .unwrap();
-    assert!(stored.snapshot.game.turns().is_empty());
+    assert!(stored.snapshot.game().turns().is_empty());
     app.command("", "[committed turn 1]");
     app.command("/quit", "Session closed");
     assert!(app.finish().success());
@@ -213,13 +216,13 @@ fn explicit_backup_recovery_creates_a_fresh_slot_and_preserves_damaged_originals
         let mut repo = LocalRepository::new(root.path().into()).unwrap();
         let page = repo
             .list(
-                SavePage::new(None, 100).unwrap(),
+                SavePage::new(None, PageSize::new(100).unwrap()),
                 &CancellationSource::default().token(),
             )
             .unwrap();
         assert_eq!(page.entries.len(), 2);
         assert!(page.entries.iter().any(|e| e.id != receipt.metadata.id
-            && matches!(e.status, SaveListingStatus::Valid { turn_count: 0, .. })));
+            && matches!(&e.status, SaveListingStatus::Inspected { primary: PrimaryCopy::Valid(summary), .. } if summary.turns.get() == 0)));
     }
 }
 #[test]
@@ -235,7 +238,7 @@ fn both_fixture_backends_restart_from_disk_and_live_saves_are_vendor_neutral() {
         let mut repo = LocalRepository::new(app._data.path().into()).unwrap();
         let page = repo
             .list(
-                SavePage::new(None, 100).unwrap(),
+                SavePage::new(None, PageSize::new(100).unwrap()),
                 &CancellationSource::default().token(),
             )
             .unwrap();
@@ -247,8 +250,8 @@ fn both_fixture_backends_restart_from_disk_and_live_saves_are_vendor_neutral() {
                 &CancellationSource::default().token(),
             )
             .unwrap();
-        assert_eq!(original.snapshot.source, StorySource::Live);
-        assert_eq!(original.snapshot.game.turns().len(), 1);
+        assert_eq!(original.snapshot.source(), StorySource::Live);
+        assert_eq!(original.snapshot.game().turns().len(), 1);
         // Resume with the peer backend, not the one that created the save.
         let peer = Fixture::new(!claude);
         peer.set(&data["turns"][1], 0, false, None);
@@ -290,12 +293,15 @@ fn both_fixture_backends_restart_from_disk_and_live_saves_are_vendor_neutral() {
                 &CancellationSource::default().token(),
             )
             .unwrap();
-        assert_eq!(stored.snapshot.game.turns().len(), 2);
+        assert_eq!(stored.snapshot.game().turns().len(), 2);
         assert_eq!(
-            stored.snapshot.game.turns()[0],
-            original.snapshot.game.turns()[0]
+            stored.snapshot.game().turns()[0],
+            original.snapshot.game().turns()[0]
         );
-        assert_eq!(stored.snapshot.game.world(), original.snapshot.game.world());
+        assert_eq!(
+            stored.snapshot.game().world(),
+            original.snapshot.game().world()
+        );
     }
 }
 
@@ -366,11 +372,11 @@ fn startup_policy_changes_persist_after_auth_and_failed_auth_never_rewrites_a_sa
                 SaveCopy::Primary,
             )
             .unwrap();
-            assert_eq!(loaded.snapshot.game.limits().max_major_events.get(), cap);
+            assert_eq!(loaded.snapshot.game().limits().max_major_events.get(), cap);
             assert_eq!(
                 loaded
                     .snapshot
-                    .game
+                    .game()
                     .original_limits()
                     .max_major_events
                     .get(),
@@ -414,7 +420,7 @@ fn in_session_load_keeps_failed_edit_buffers_and_save_copy_switches_slots_only_a
     let mut reader = LocalRepository::new(app._data.path().into()).unwrap();
     let token = CancellationSource::default().token();
     let page = reader
-        .list(SavePage::new(None, 100).unwrap(), &token)
+        .list(SavePage::new(None, PageSize::new(100).unwrap()), &token)
         .unwrap();
     assert_eq!(page.entries.len(), 2);
     let copy_id = page
@@ -434,7 +440,7 @@ fn in_session_load_keeps_failed_edit_buffers_and_save_copy_switches_slots_only_a
             .load(&receipt.metadata.id, SaveCopy::Primary, &token)
             .unwrap()
             .snapshot
-            .game
+            .game()
             .turns()
             .len(),
         0
@@ -444,7 +450,7 @@ fn in_session_load_keeps_failed_edit_buffers_and_save_copy_switches_slots_only_a
             .load(&copy_id, SaveCopy::Primary, &token)
             .unwrap()
             .snapshot
-            .game
+            .game()
             .turns()
             .len(),
         1

@@ -7,7 +7,7 @@ bash scripts/test_mutation_outcome.sh
 manifest=scripts/mutations/manifest.json
 registry=docs/decisions/required-tests.json
 jq -e --slurpfile registry "$registry" '
-  type == "array" and length >= 42
+  type == "array" and length >= 45
   and ([.[].id] | length == (unique | length))
   and ([.[].id] as $ids | all([
     "name-only-deduplication", "duplicate-opening-request",
@@ -26,9 +26,13 @@ jq -e --slurpfile registry "$registry" '
     "accept-stale-worker-result", "accept-cancelled-worker-success", "commit-worker-turn-twice", "ignore-headless-interrupt", "block-final-error-report", "advance-demo-on-cancel",
     "accept-stale-storage-receipt", "autosave-unaccepted-generation",
     "rotate-corrupt-primary", "mark-post-rename-failure-clean",
-    "retry-generation-on-save-failure"
+    "retry-generation-on-save-failure", "accept-codex-duplicate-control",
+    "accept-claude-duplicate-auth", "count-input-read-ahead"
   ][]; . as $id | $ids | index($id) != null))
   and all(.[];
+    (if (.id | test("^(accept-codex-duplicate-control|accept-claude-duplicate-auth|count-input-read-ahead)$")) then
+      (.failure_contains | type == "string" and length > 0) else true end)
+    and
     (if (.id | test("^(accept-stale-storage-receipt|autosave-unaccepted-generation|rotate-corrupt-primary|mark-post-rename-failure-clean|retry-generation-on-save-failure)$")) then
       (.failure_contains | type == "string" and length > 0) else true end)
     and
@@ -47,7 +51,13 @@ mutation_root=$(mktemp -d)
 trap 'rm -rf -- "$mutation_root"' EXIT
 mkdir "$mutation_root/work"
 # Include unstaged and nonignored new source, never .git or build artifacts.
-git ls-files -z --cached --others --exclude-standard > "$mutation_root/files"
+git ls-files -z --cached --others --exclude-standard |
+  while IFS= read -r -d '' source_path; do
+    # Include the current worktree: moved/deleted tracked files no longer exist.
+    if [[ -e "$source_path" || -L "$source_path" ]]; then
+      printf '%s\0' "$source_path"
+    fi
+  done > "$mutation_root/files"
 tar -cf "$mutation_root/source.tar" --null -T "$mutation_root/files"
 tar -xf "$mutation_root/source.tar" -C "$mutation_root/work"
 export CARGO_TARGET_DIR="$mutation_root/target"

@@ -15,7 +15,12 @@ fn id() -> SaveId {
     SaveId::new("harbour-0123456789abcdef0123456789abcdef").unwrap()
 }
 struct ReadRepository(StoredGame);
-impl GameRepository for ReadRepository {
+impl cyoa_core::persistence::GameRepository for ReadRepository {
+    type Context = cyoa_application::cancellation::CancellationToken;
+    type Failure = cyoa_application::persistence::StorageFailure;
+    type Attempt = cyoa_application::persistence::PendingWrite;
+    type Stored = cyoa_application::persistence::StoredGame;
+
     fn load(
         &mut self,
         id: &SaveId,
@@ -30,6 +35,7 @@ impl GameRepository for ReadRepository {
     fn create(
         &mut self,
         _: SaveSnapshot,
+        _: &dyn AttemptObserver<PendingWrite>,
         _: &CancellationToken,
     ) -> Result<SaveReceipt, StorageFailure> {
         panic!("load policy must not write automatically")
@@ -38,6 +44,7 @@ impl GameRepository for ReadRepository {
         &mut self,
         _: SaveTarget,
         _: SaveSnapshot,
+        _: &dyn AttemptObserver<PendingWrite>,
         _: &CancellationToken,
     ) -> Result<SaveReceipt, StorageFailure> {
         panic!("load policy must not write automatically")
@@ -45,10 +52,13 @@ impl GameRepository for ReadRepository {
     fn reconcile(
         &mut self,
         _: PendingWrite,
+        _: &dyn AttemptObserver<PendingWrite>,
         _: &CancellationToken,
     ) -> Result<SaveReceipt, StorageFailure> {
         panic!("unexpected reconcile")
     }
+}
+impl cyoa_application::persistence::SaveQueries for ReadRepository {
     fn list(
         &mut self,
         _: SavePage,
@@ -97,7 +107,7 @@ fn repeated_codec_restore_cycles_rebind_every_snapshot_without_resurrecting_even
  {
     let bytes = include_bytes!("fixtures/saves/v1-full-story.json");
     let current = load(bytes, RestoreLimits::Current(narrowed()));
-    let game = &current.stored.snapshot.game;
+    let game = current.stored.snapshot.game();
     let creation = game.original_limits();
     assert!(current.changed_by_restore);
     assert_eq!(creation.max_major_events.get(), 4);
@@ -133,13 +143,13 @@ fn repeated_codec_restore_cycles_rebind_every_snapshot_without_resurrecting_even
     assert!(!unchanged.changed_by_restore);
     let original = load(&bytes, RestoreLimits::Original);
     assert!(original.changed_by_restore);
-    assert_eq!(original.stored.snapshot.game.original_limits(), creation);
-    assert_eq!(original.stored.snapshot.game.limits(), creation);
-    assert_eq!(snapshots(&original.stored.snapshot.game), snapshots(game));
+    assert_eq!(original.stored.snapshot.game().original_limits(), creation);
+    assert_eq!(original.stored.snapshot.game().limits(), creation);
+    assert_eq!(snapshots(original.stored.snapshot.game()), snapshots(game));
     let bytes = encode(&original.stored.snapshot, &original.stored.metadata).unwrap();
     let again = load(&bytes, RestoreLimits::Original);
     assert!(!again.changed_by_restore);
-    let mut restored = again.stored.snapshot.game;
+    let mut restored = again.stored.snapshot.into_game();
     restored.rewind(TurnCount::new(2).unwrap()).unwrap();
     assert_eq!(
         restored
@@ -171,9 +181,9 @@ fn repeated_codec_restore_cycles_rebind_every_snapshot_without_resurrecting_even
         ScriptedBackend::new([Ok(fixture["turns"][4].to_string())]),
         templates,
     ));
-    cases
+    restored = cases
         .take_turn(
-            &mut restored,
+            restored,
             TurnDirection::Continue,
             &CancellationSource::default().token(),
             &mut |_| {},
@@ -208,7 +218,7 @@ fn zero_turn_restore_uses_selected_cap_and_preserves_established_single_playable
     fixture["game"]["character_index"] = 0.into();
     let bytes = serde_json::to_vec(&fixture).unwrap();
     let loaded = load(&bytes, RestoreLimits::Current(narrowed()));
-    let game = &loaded.stored.snapshot.game;
+    let game = loaded.stored.snapshot.game();
     assert_eq!(game.current_summary().major_events().limit().get(), 1);
     assert_eq!(game.protagonist().description().as_str(), "A mason");
     let encoded = encode(&loaded.stored.snapshot, &loaded.stored.metadata).unwrap();
@@ -217,7 +227,7 @@ fn zero_turn_restore_uses_selected_cap_and_preserves_established_single_playable
         restored
             .stored
             .snapshot
-            .game
+            .game()
             .current_summary()
             .major_events()
             .limit()
@@ -228,7 +238,7 @@ fn zero_turn_restore_uses_selected_cap_and_preserves_established_single_playable
         restored
             .stored
             .snapshot
-            .game
+            .game()
             .world()
             .cast()
             .playable()

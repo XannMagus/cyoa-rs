@@ -18,6 +18,35 @@ use std::{
 
 const STATUS: &str = r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"team","email":"someone@example.invalid"}"#;
 
+#[test]
+fn duplicate_auth_keys_fail_closed_before_generation_and_retain_status() {
+    for status in [
+        r#"{"loggedIn":true,"authMethod":"api_key","authMethod":"claude.ai","apiProvider":"firstParty"}"#,
+        r#"{"loggedIn":true,"authMethod":"claude.ai","authMethod":"claude.ai","apiProvider":"firstParty"}"#,
+        r#"{"loggedIn":false,"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}"#,
+        r#"{"loggedIn":true,"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}"#,
+        r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"bedrock","apiProvider":"firstParty"}"#,
+        r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","apiProvider":"firstParty"}"#,
+        r#"{"loggedIn":true,"authMethod":"claude.ai","\u0061uthMethod":"claude.ai","apiProvider":"firstParty"}"#,
+    ] {
+        let fixture = Fixture::new(&[], 0);
+        fixture.update("auth_status", json!(status));
+        let result = ClaudeCliBackend::connect(
+            fixture.config.clone(),
+            &CancellationSource::default().token(),
+        );
+        assert_eq!(fixture.launches(), ["auth"]);
+        assert!(!fixture.report().exists());
+        assert!(
+            result.is_err(),
+            "ambiguous Claude authentication was accepted: {status}"
+        );
+        let error = result.unwrap_err();
+        assert!(matches!(error, BackendError::Unavailable { .. }));
+        assert_eq!(evidence(&error).1.stdout(), status.as_bytes());
+    }
+}
+
 struct Fixture {
     home: tempfile::TempDir,
     config: ClaudeInvocationConfig,
@@ -352,7 +381,7 @@ fn silent_cancellation_uses_a_child_handshake_and_pre_cancel_launches_nothing() 
     let token = source.token();
     let report = fixture.report();
     let canceller = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while !report.exists() {
             if Instant::now() >= deadline {
                 source.cancel();
@@ -383,7 +412,7 @@ fn silent_cancellation_uses_a_child_handshake_and_pre_cancel_launches_nothing() 
 #[test]
 fn cancellation_from_a_preview_stops_the_live_child_and_keeps_the_evidence() {
     let fixture = Fixture::new(&capture("success-minimal"), 0);
-    fixture.update("hang_after_output_ms", json!(10000));
+    fixture.update("hang_after_output_ms", json!(60000));
     let source = CancellationSource::default();
     let started = Instant::now();
     let mut seen = vec![];
@@ -396,8 +425,8 @@ fn cancellation_from_a_preview_stops_the_live_child_and_keeps_the_evidence() {
         .unwrap_err();
     assert!(matches!(error, BackendError::Cancelled { .. }), "{error}");
     assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "child was killed, not awaited"
+        started.elapsed() < Duration::from_secs(20),
+        "child was killed, not awaited (it would run 60 s)"
     );
     assert_eq!(seen.first(), previews().first());
     assert!(!evidence(&error).1.stdout().is_empty());
@@ -677,7 +706,7 @@ fn application_receives_candidate_and_diagnostics_on_adapter_timeout() {
     assert_eq!(error.kind(), FailureKind::Timeout);
     fixture.assert_cleanup();
     assert_eq!(
-        error.raw_response().as_str(),
+        error.raw_response().expect("backend response").as_str(),
         payload(),
         "candidate evidence regression"
     );

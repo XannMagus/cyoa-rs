@@ -82,7 +82,7 @@ These extra suffixes are not product prompt overrides or production instructions
 ## Findings and frozen implementation requirements
 
 The normative, deliberately narrow profile is in
-[reference/02-codex-cli.md](../../reference/02-codex-cli.md#supported-profile-01571-step-1-policy-not-yet-implemented).
+[reference/02-codex-cli.md](../../reference/02-codex-cli.md#supported-profile-01571-implemented-also-exercised-on-01593).
 It accepts one unambiguous completed agent message only after terminal completion
 and successful transport reconciliation. The tool canary has **two agent_message
 items with no phase/final discriminator**. Parsing only the JSON-looking message

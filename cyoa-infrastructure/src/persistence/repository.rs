@@ -1,5 +1,6 @@
 //! Atomic local saves. Blocking methods run only off the presentation loop.
 use super::codec;
+use crate::persistence::prepared::{PreparedWriteBytes, prepare_write};
 use cyoa_application::{cancellation::CancellationToken, persistence::*};
 use std::{
     io,
@@ -10,7 +11,9 @@ pub fn data_directory(explicit: Option<PathBuf>) -> io::Result<PathBuf> {
     if let Some(path) = explicit {
         return absolute(path);
     }
-    if let Some(path) = std::env::var_os("XDG_DATA_HOME") {
+    // The XDG spec treats an empty value as unset; a relative one is rejected
+    // explicitly rather than silently replaced by the default.
+    if let Some(path) = std::env::var_os("XDG_DATA_HOME").filter(|path| !path.is_empty()) {
         absolute(PathBuf::from(path))?;
     }
     directories::ProjectDirs::from("", "", "cyoa")
@@ -29,15 +32,7 @@ fn failure(
     kind: StorageFailureKind,
     message: impl Into<String>,
 ) -> StorageFailure {
-    StorageFailure {
-        operation: op,
-        stage,
-        kind,
-        message: message.into().into(),
-        visibility: WriteVisibility::Unchanged,
-        pending: None,
-        cleanup_errors: Box::default(),
-    }
+    StorageFailure::new(op, stage, kind, message.into())
 }
 fn io_failure(op: StorageOperation, stage: StorageStage, e: io::Error) -> StorageFailure {
     let kind = match e.kind() {
@@ -67,6 +62,7 @@ pub(super) fn decode_failure(op: StorageOperation, e: codec::SaveCodecError) -> 
 mod linux {
     include!("repository_tests.rs");
     use super::super::filesystem::Directory;
+    use super::super::save_id::{COLLISION_ATTEMPTS, generated_save_id};
     use super::*;
     use std::{collections::BTreeSet, fs::File, io::Write};
 
@@ -189,20 +185,13 @@ mod linux {
             let op = StorageOperation::Create;
             Self::admitted(cancel, op)?;
             let dir = self.directory(true, op)?;
-            for _ in 0..8 {
+            for _ in 0..COLLISION_ATTEMPTS {
                 let random = self
                     .ops
                     .random()
                     .map_err(|e| io_failure(op, StorageStage::Prepare, e))?;
-                let suffix = random
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>();
-                let id = SaveId::new(format!(
-                    "{}-{suffix}",
-                    slug(snapshot.game.world().outline().title().as_str())
-                ))
-                .expect("generated grammar");
+                let id =
+                    generated_save_id(snapshot.game().world().outline().title().as_str(), random);
                 let _lock = Self::lock(&dir, &id, op)?;
                 if occupied(&dir, &id).map_err(|e| io_failure(op, StorageStage::Prepare, e))? {
                     continue;
@@ -228,11 +217,12 @@ mod linux {
             let _lock = Self::lock(&dir, &target.id, op)?;
             let old = self
                 .read(&dir, &target.id, SaveCopy::Primary, op)
-                .map_err(|mut e| {
-                    if e.kind == StorageFailureKind::NotFound {
-                        e.kind = StorageFailureKind::Conflict;
+                .map_err(|e| {
+                    if e.kind() == StorageFailureKind::NotFound {
+                        e.with_kind(StorageFailureKind::Conflict)
+                    } else {
+                        e
                     }
-                    e
                 })?;
             if old.stamp != target.expected_stamp {
                 return Err(conflict(op));
@@ -267,7 +257,7 @@ mod linux {
                     .map_err(|e| io_failure(op, StorageStage::Prepare, e))?,
             };
             let bytes = codec::encode(snapshot, &metadata).map_err(|e| decode_failure(op, e))?;
-            PendingWrite::new(id, previous, codec::stamp(&bytes), bytes).map_err(|e| {
+            prepare_write(id, previous, codec::stamp(&bytes), bytes).map_err(|e| {
                 failure(
                     op,
                     StorageStage::Prepare,
@@ -285,10 +275,11 @@ mod linux {
         ) -> Result<SaveReceipt, StorageFailure> {
             let mut visibility = WriteVisibility::Unchanged;
             let result = self.apply(&attempt, cancel, op, &mut visibility);
-            result.map_err(|mut e| {
-                e.visibility = visibility;
-                e.pending = Some(Box::new(attempt));
-                e
+            // `apply` only ever records the attempt's own stamp as replaced.
+            result.map_err(|e| match visibility {
+                WriteVisibility::Replaced { .. } => e.replaced(attempt),
+                WriteVisibility::Unknown => e.visibility_unknown().prepared(attempt),
+                WriteVisibility::Unchanged => e.prepared(attempt),
             })
         }
         fn apply(
@@ -306,6 +297,7 @@ mod linux {
                 .map_err(|e| decode_failure(op, e))?;
             let dir = self.directory(attempt.previous_stamp().is_none(), op)?;
             let _lock = Self::lock(&dir, attempt.target(), op)?;
+            sweep_orphaned_temps(&dir, attempt.target());
             let primary = name(attempt.target(), SaveCopy::Primary);
             let backup = name(attempt.target(), SaveCopy::Backup);
             dir.checked_optional(&backup)
@@ -352,11 +344,11 @@ mod linux {
                 }
                 _ => return Err(conflict(op)),
             };
-            let mut new = self.temp(&dir, attempt.bytes(), false, op)?;
+            let mut new = self.temp(&dir, attempt.target(), attempt.bytes(), false, op)?;
             let write_result = (|| {
                 Self::admitted(cancel, op)?;
                 if let Some(old) = &old {
-                    let mut tmp = self.temp(&dir, old, true, op)?;
+                    let mut tmp = self.temp(&dir, attempt.target(), old, true, op)?;
                     let result = (|| {
                         self.ops
                             .check(Point::BackupPersist)
@@ -420,13 +412,14 @@ mod linux {
         fn temp(
             &mut self,
             dir: &Directory,
+            id: &SaveId,
             bytes: &[u8],
             backup: bool,
             op: StorageOperation,
         ) -> Result<Option<tempfile::NamedTempFile>, StorageFailure> {
             let mut temp = Some(
                 tempfile::Builder::new()
-                    .prefix(".cyoa-")
+                    .prefix(&temp_prefix(id))
                     .permissions(std::fs::Permissions::from_mode(0o600))
                     .tempfile_in(&dir.path)
                     .map_err(|e| io_failure(op, StorageStage::Write, e))?,
@@ -476,19 +469,53 @@ mod linux {
         path: &Path,
         noclobber: bool,
     ) -> io::Result<()> {
+        persist_with(temp, path, noclobber, rename_noreplace)
+    }
+    fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        Ok(renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?)
+    }
+    /// A save is always published by one rename, so it keeps exactly one link.
+    /// `tempfile`'s `persist_noclobber` falls back to hard-link-then-unlink when
+    /// the filesystem rejects `RENAME_NOREPLACE`, ignoring unlink errors; a crash
+    /// or failed unlink there would leave a two-link primary that `open_file`
+    /// rejects. Callers re-check slot occupancy under the slot lock immediately
+    /// before publishing, so an unsupported no-replace rename falls back to a
+    /// plain atomic rename instead.
+    fn persist_with(
+        temp: &mut Option<tempfile::NamedTempFile>,
+        path: &Path,
+        noclobber: bool,
+        noreplace: fn(&Path, &Path) -> io::Result<()>,
+    ) -> io::Result<()> {
         let file = temp.take().expect("owned temp");
-        let result = if noclobber {
-            file.persist_noclobber(path)
-        } else {
-            file.persist(path)
-        };
-        match result {
+        if noclobber {
+            match noreplace(file.path(), path) {
+                Ok(()) => {
+                    // The rename already moved the file; only forget the old name.
+                    file.into_temp_path().keep().map_err(|e| e.error)?;
+                    return Ok(());
+                }
+                Err(e) if !unsupported_noreplace(&e) => {
+                    *temp = Some(file);
+                    return Err(e);
+                }
+                Err(_) => {}
+            }
+        }
+        match file.persist(path) {
             Ok(_) => Ok(()),
             Err(e) => {
                 *temp = Some(e.file);
                 Err(e.error)
             }
         }
+    }
+    fn unsupported_noreplace(error: &io::Error) -> bool {
+        use rustix::io::Errno;
+        [Errno::INVAL, Errno::NOSYS, Errno::OPNOTSUPP]
+            .iter()
+            .any(|errno| error.raw_os_error() == Some(errno.raw_os_error()))
     }
     fn combine_cleanup<T>(
         result: Result<T, StorageFailure>,
@@ -498,7 +525,7 @@ mod linux {
         match cleanup {
             Ok(()) => result,
             Err(e) => {
-                let mut failure = match result {
+                let failure = match result {
                     Err(e) => e,
                     Ok(_) => io_failure(
                         op,
@@ -506,10 +533,7 @@ mod linux {
                         io::Error::other("save cleanup failed"),
                     ),
                 };
-                let mut errors = failure.cleanup_errors.into_vec();
-                errors.push(e.to_string());
-                failure.cleanup_errors = errors.into();
-                Err(failure)
+                Err(failure.with_cleanup_errors([e.to_string()]))
             }
         }
     }
@@ -519,6 +543,26 @@ mod linux {
             id.as_str(),
             if copy == SaveCopy::Backup { ".bak" } else { "" }
         )
+    }
+    /// Temps carry their slot ID (IDs never contain `.`), so a slot's leftovers
+    /// can be told apart from another slot's live writes.
+    fn temp_prefix(id: &SaveId) -> String {
+        format!(".cyoa-{}.", id.as_str())
+    }
+    /// Removes this slot's temps left behind by a killed helper. Only the
+    /// holder of the slot lock writes the slot's temps, so under the lock every
+    /// match is an orphan. Best effort: leftovers are inert, unreferenced
+    /// files and must never block a save.
+    fn sweep_orphaned_temps(dir: &Directory, id: &SaveId) {
+        let prefix = temp_prefix(id);
+        let Ok(entries) = dir.names() else { return };
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str()
+                && name.starts_with(&prefix)
+            {
+                let _ = dir.remove(name);
+            }
+        }
     }
     fn occupied(dir: &Directory, id: &SaveId) -> io::Result<bool> {
         for suffix in [".json", ".json.bak", ".assets"] {
@@ -536,48 +580,40 @@ mod linux {
             "save changed or slot is occupied; create a save copy",
         )
     }
-    fn slug(title: &str) -> String {
-        let mut result = String::new();
-        for c in title.chars() {
-            if c.is_ascii_alphanumeric() {
-                if result.len() == 40 {
-                    break;
-                }
-                result.push(c.to_ascii_lowercase());
-            } else if !result.is_empty() && !result.ends_with('-') && result.len() < 40 {
-                result.push('-');
-            }
-        }
-        let result = result.trim_end_matches('-');
-        if result.is_empty() {
-            "story".into()
-        } else {
-            result.into()
-        }
-    }
-    impl GameRepository for LocalRepository {
+    impl cyoa_core::persistence::GameRepository for LocalRepository {
+        type Context = cyoa_application::cancellation::CancellationToken;
+        type Failure = cyoa_application::persistence::StorageFailure;
+        type Attempt = cyoa_application::persistence::PendingWrite;
+        type Stored = cyoa_application::persistence::StoredGame;
+
         fn create(
             &mut self,
             snapshot: SaveSnapshot,
+            prepared: &dyn AttemptObserver<PendingWrite>,
             cancel: &CancellationToken,
         ) -> Result<SaveReceipt, StorageFailure> {
             let pending = self.prepare_create(&snapshot, cancel)?;
+            prepared.publish(pending.clone());
             self.execute_pending(pending, cancel, StorageOperation::Create)
         }
         fn replace(
             &mut self,
             target: SaveTarget,
             snapshot: SaveSnapshot,
+            prepared: &dyn AttemptObserver<PendingWrite>,
             cancel: &CancellationToken,
         ) -> Result<SaveReceipt, StorageFailure> {
             let pending = self.prepare_replace(&target, &snapshot, cancel)?;
+            prepared.publish(pending.clone());
             self.execute_pending(pending, cancel, StorageOperation::Replace)
         }
         fn reconcile(
             &mut self,
             attempt: PendingWrite,
+            prepared: &dyn AttemptObserver<PendingWrite>,
             cancel: &CancellationToken,
         ) -> Result<SaveReceipt, StorageFailure> {
+            prepared.publish(attempt.clone());
             self.execute_pending(attempt, cancel, StorageOperation::Reconcile)
         }
         fn load(
@@ -594,6 +630,8 @@ mod linux {
             Self::admitted(cancel, op)?;
             Ok(stored)
         }
+    }
+    impl cyoa_application::persistence::SaveQueries for LocalRepository {
         fn list(
             &mut self,
             page: SavePage,
@@ -603,7 +641,7 @@ mod linux {
             Self::admitted(cancel, op)?;
             let dir = match self.directory(false, op) {
                 Ok(d) => d,
-                Err(e) if e.kind == StorageFailureKind::NotFound => {
+                Err(e) if e.kind() == StorageFailureKind::NotFound => {
                     return Ok(SavePageResult {
                         entries: vec![],
                         next: None,
@@ -632,48 +670,49 @@ mod linux {
                     && page.after().is_none_or(|after| id > *after)
                 {
                     ids.insert(id);
-                    if ids.len() > page.limit() as usize + 1 {
+                    if ids.len() > usize::from(page.size().get()) + 1 {
                         ids.pop_last();
                     }
                 }
             }
-            let more = ids.len() > page.limit() as usize;
+            let more = ids.len() > usize::from(page.size().get());
             if more {
                 ids.pop_last();
             }
             let mut entries = vec![];
             for id in ids {
                 Self::admitted(cancel, op)?;
-                let backup_available = dir.open_file(&name(&id, SaveCopy::Backup), false).is_ok();
+                // Both copies are read under the slot lock, as every other read is.
                 let status = match Self::lock(&dir, &id, op) {
-                    Err(e) if e.kind == StorageFailureKind::Busy => SaveListingStatus::Busy,
+                    Err(e) if e.kind() == StorageFailureKind::Busy => SaveListingStatus::Busy,
                     Err(_) => SaveListingStatus::Unreadable,
-                    Ok(_lock) => match self.read(&dir, &id, SaveCopy::Primary, op) {
-                        Ok(g) => SaveListingStatus::Valid {
-                            title: g.snapshot.game.world().outline().title().as_str().into(),
-                            saved_at: g.metadata.saved_at,
-                            turn_count: g.snapshot.game.turns().len(),
-                            source: g.snapshot.source,
-                        },
-                        Err(e) => match e.kind {
-                            StorageFailureKind::FutureVersion { found, .. } => {
-                                SaveListingStatus::FutureVersion { version: found }
-                            }
-                            StorageFailureKind::Corrupt { .. } | StorageFailureKind::TooLarge => {
-                                SaveListingStatus::Corrupt
-                            }
-                            StorageFailureKind::NotFound if backup_available => {
-                                SaveListingStatus::BackupOnly
-                            }
-                            _ => SaveListingStatus::Unreadable,
-                        },
-                    },
+                    Ok(_lock) => {
+                        let backup = if dir.open_file(&name(&id, SaveCopy::Backup), false).is_ok() {
+                            BackupCopy::Present
+                        } else {
+                            BackupCopy::Absent
+                        };
+                        let primary = match self.read(&dir, &id, SaveCopy::Primary, op) {
+                            Ok(g) => PrimaryCopy::Valid(SaveSummary {
+                                title: g.snapshot.game().world().outline().title().clone(),
+                                saved_at: g.metadata.saved_at,
+                                turns: SavedTurnCount::new(g.snapshot.game().turns().len()),
+                                source: g.snapshot.source(),
+                            }),
+                            Err(e) => match e.kind() {
+                                StorageFailureKind::FutureVersion { found, .. } => {
+                                    PrimaryCopy::FutureVersion { version: found }
+                                }
+                                StorageFailureKind::Corrupt { .. }
+                                | StorageFailureKind::TooLarge => PrimaryCopy::Corrupt,
+                                StorageFailureKind::NotFound => PrimaryCopy::Missing,
+                                _ => PrimaryCopy::Unreadable,
+                            },
+                        };
+                        SaveListingStatus::Inspected { primary, backup }
+                    }
                 };
-                entries.push(SaveListing {
-                    id,
-                    status,
-                    backup_available,
-                });
+                entries.push(SaveListing { id, status });
             }
             let next = if more {
                 entries.last().map(|e| e.id.clone())
@@ -697,10 +736,16 @@ impl LocalRepository {
     }
 }
 #[cfg(not(target_os = "linux"))]
-impl GameRepository for LocalRepository {
+impl cyoa_core::persistence::GameRepository for LocalRepository {
+    type Context = cyoa_application::cancellation::CancellationToken;
+    type Failure = cyoa_application::persistence::StorageFailure;
+    type Attempt = cyoa_application::persistence::PendingWrite;
+    type Stored = cyoa_application::persistence::StoredGame;
+
     fn create(
         &mut self,
         _: SaveSnapshot,
+        _: &dyn AttemptObserver<PendingWrite>,
         _: &CancellationToken,
     ) -> Result<SaveReceipt, StorageFailure> {
         Err(unsupported(StorageOperation::Create))
@@ -709,6 +754,7 @@ impl GameRepository for LocalRepository {
         &mut self,
         _: SaveTarget,
         _: SaveSnapshot,
+        _: &dyn AttemptObserver<PendingWrite>,
         _: &CancellationToken,
     ) -> Result<SaveReceipt, StorageFailure> {
         Err(unsupported(StorageOperation::Replace))
@@ -716,6 +762,7 @@ impl GameRepository for LocalRepository {
     fn reconcile(
         &mut self,
         _: PendingWrite,
+        _: &dyn AttemptObserver<PendingWrite>,
         _: &CancellationToken,
     ) -> Result<SaveReceipt, StorageFailure> {
         Err(unsupported(StorageOperation::Reconcile))
@@ -728,6 +775,9 @@ impl GameRepository for LocalRepository {
     ) -> Result<StoredGame, StorageFailure> {
         Err(unsupported(StorageOperation::Load))
     }
+}
+#[cfg(not(target_os = "linux"))]
+impl cyoa_application::persistence::SaveQueries for LocalRepository {
     fn list(
         &mut self,
         _: SavePage,

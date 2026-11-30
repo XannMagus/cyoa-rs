@@ -82,4 +82,4 @@ including doctests and all eleven runtime mutations**. See
 [verification](evidence/repairs-verification.log) and
 [full contract log](evidence/repairs-contracts.log). The three review defects are
 repaired; step 2 is ready for commit review, and remains uncommitted.
-The next implementation slice is the [step-3 handoff](../../docs/plans/phase1-codex-step3-handoff.md).
+The next implementation slice is the [step-3 handoff](https://github.com/XannMagus/cyoa-rs/blob/b7c15be3dd933f5e2b5f829dca34f31a58c73b37/docs/plans/phase1-codex-step3-handoff.md).

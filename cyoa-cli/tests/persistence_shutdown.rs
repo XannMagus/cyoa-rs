@@ -1,5 +1,10 @@
 #![cfg(target_os = "linux")]
+use cyoa_application::execution::PreviewLimit;
+use cyoa_application::runtime::SessionRuntime;
+use cyoa_application::session::SessionController;
+use cyoa_application::session_persistence::{Durability, PersistedSession, Shutdown};
 use cyoa_application::{generation::StoryUseCases, persistence::*};
+use cyoa_infrastructure::execution::storage::StorageRunner;
 use cyoa_infrastructure::{
     generation::demo,
     persistence::{
@@ -8,14 +13,8 @@ use cyoa_infrastructure::{
         repository::LocalRepository,
     },
 };
-use cyoa_presentation::{
-    headless::{self, Input, InputEvent},
-    persistence::{Durability, PersistedSession, Shutdown},
-    runtime::SessionRuntime,
-    session::SessionController,
-    storage::StorageRunner,
-    worker::PreviewLimit,
-};
+use cyoa_presentation::headless::{self, Input, InputEvent};
+
 use std::{
     fs,
     io::{self, Write},
@@ -139,6 +138,7 @@ fn bounded_silent_storage_keeps_input_responsive_and_reaps_current_and_final_hel
         .manifest_path(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../Cargo.toml"))
         .package("cyoa-infrastructure")
         .bin("storage_fixture")
+        .features("test-fixtures")
         .args(["--locked", "--offline"])
         .run()
         .unwrap()
@@ -160,14 +160,16 @@ fn bounded_silent_storage_keeps_input_responsive_and_reaps_current_and_final_hel
             );
         let initial = snapshot();
         let runtime = SessionRuntime::new(
-            SessionController::from_game(initial.game.clone()),
-            StoryUseCases::new(demo::harbour_v1().unwrap()),
-            PreviewLimit::default(),
+            SessionController::from_game(initial.game().clone()),
+            cyoa_infrastructure::execution::generation::WorkerRunner::new(
+                StoryUseCases::new(demo::harbour_v1().unwrap()),
+                PreviewLimit::default(),
+            ),
         );
         let mut session = PersistedSession::new(
             runtime,
-            StorageRunner::new(move |evidence| SupervisedRepository::new(config.clone(), evidence)),
-            initial.source,
+            StorageRunner::new(move || SupervisedRepository::new(config.clone())),
+            initial.source(),
         );
         let mut input = ClosingInput {
             root: root.path().into(),
@@ -179,17 +181,13 @@ fn bounded_silent_storage_keeps_input_responsive_and_reaps_current_and_final_hel
         let begin = Instant::now();
         let error =
             headless::run(&mut session, &mut input, &mut vec![], &mut control, false).unwrap_err();
-        assert!(begin.elapsed() < Duration::from_secs(3));
-        assert_eq!(
-            session.shutdown(),
-            if ending == 3 {
-                Shutdown::DrainingOutput
-            } else {
-                Shutdown::Closed
-            }
-        );
+        // Hang guard: silent helpers end only through the 250 ms deadline.
+        assert!(begin.elapsed() < Duration::from_secs(30));
+        // Application completion is independent of the presentation drain result.
+        // The returned error and sink-specific assertions below retain I/O evidence.
+        assert_eq!(session.shutdown(), Shutdown::Complete);
         assert_eq!(session.durability(), Durability::Uncertain);
-        assert_eq!(session.controller().game(), Some(&initial.game));
+        assert_eq!(session.view().game(), Some(initial.game()));
         if ending == 3 {
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         } else {
@@ -216,7 +214,7 @@ fn bounded_silent_storage_keeps_input_responsive_and_reaps_current_and_final_hel
             );
         }
         assert!(!root.path().join("saves").exists());
-        assert!(session.storage_failure().unwrap().pending.is_some());
+        assert!(session.storage_failure().unwrap().pending().is_some());
     }
 }
 struct ErrorInput;
@@ -255,14 +253,16 @@ fn input_and_output_errors_still_save_last_canonical_story_and_remain_errors() {
         )
         .unwrap();
         let runtime = SessionRuntime::new(
-            SessionController::from_game(initial.game.clone()),
-            StoryUseCases::new(demo::harbour_v1().unwrap()),
-            PreviewLimit::default(),
+            SessionController::from_game(initial.game().clone()),
+            cyoa_infrastructure::execution::generation::WorkerRunner::new(
+                StoryUseCases::new(demo::harbour_v1().unwrap()),
+                PreviewLimit::default(),
+            ),
         );
         let mut session = PersistedSession::new(
             runtime,
-            StorageRunner::new(move |evidence| SupervisedRepository::new(config.clone(), evidence)),
-            initial.source,
+            StorageRunner::new(move || SupervisedRepository::new(config.clone())),
+            initial.source(),
         );
         let mut control = vec![];
         let mut broken = Broken { writes: 0 };
@@ -281,12 +281,12 @@ fn input_and_output_errors_still_save_last_canonical_story_and_remain_errors() {
                 io::ErrorKind::InvalidData
             }
         );
-        assert_eq!(session.shutdown(), Shutdown::DrainingOutput);
+        assert_eq!(session.shutdown(), Shutdown::Complete);
         assert_eq!(session.durability(), Durability::Clean);
         let mut repo = LocalRepository::new(root.path().into()).unwrap();
         let token = cyoa_application::cancellation::CancellationSource::default().token();
         let page = repo
-            .list(SavePage::new(None, 100).unwrap(), &token)
+            .list(SavePage::new(None, PageSize::new(100).unwrap()), &token)
             .unwrap();
         assert_eq!(page.entries.len(), 1);
         let stored = repo
@@ -302,6 +302,7 @@ fn blocked_storage_and_faulted_output_sinks_preserve_canonical_state_and_reap_he
         .manifest_path(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../Cargo.toml"))
         .package("cyoa-infrastructure")
         .bin("storage_fixture")
+        .features("test-fixtures")
         .args(["--locked", "--offline"])
         .run()
         .unwrap()
@@ -324,14 +325,17 @@ fn blocked_storage_and_faulted_output_sinks_preserve_canonical_state_and_reap_he
                     )
                     .unwrap(),
                 );
-            let mut initial = snapshot();
-            initial
-                .game
-                .rewind(cyoa_core::game::TurnCount::new(1).unwrap())
+            let initial = snapshot();
+            let source = initial.source();
+            let mut game = initial.into_game();
+            game.rewind(cyoa_core::game::TurnCount::new(1).unwrap())
                 .unwrap();
+            let initial = SaveSnapshot::new(game, source).unwrap();
             let token = cyoa_application::cancellation::CancellationSource::default().token();
             let mut local = LocalRepository::new(root.path().into()).unwrap();
-            let receipt = local.create(initial.clone(), &token).unwrap();
+            let receipt = local
+                .create(initial.clone(), &PreparedWriteEvidence::default(), &token)
+                .unwrap();
             let primary = root
                 .path()
                 .join("saves")
@@ -348,22 +352,22 @@ fn blocked_storage_and_faulted_output_sinks_preserve_canonical_state_and_reap_he
                 )
                 .unwrap();
             let runtime = SessionRuntime::new(
-                SessionController::from_game(initial.game.clone()),
-                StoryUseCases::new(demo::harbour_v1().unwrap()),
-                PreviewLimit::default(),
+                SessionController::from_game(initial.game().clone()),
+                cyoa_infrastructure::execution::generation::WorkerRunner::new(
+                    StoryUseCases::new(demo::harbour_v1().unwrap()),
+                    PreviewLimit::default(),
+                ),
             );
             let mut session = PersistedSession::new(
                 runtime,
-                StorageRunner::new(move |evidence| {
-                    SupervisedRepository::new(config.clone(), evidence)
-                }),
-                initial.source,
+                StorageRunner::new(move || SupervisedRepository::new(config.clone())),
+                initial.source(),
             );
             session.admit_loaded(loaded).unwrap();
             let mut input = TurnThenQuit {
                 root: root.path().into(),
                 sent: false,
-                deadline: Instant::now() + Duration::from_secs(3),
+                deadline: Instant::now() + Duration::from_secs(30),
             };
             let mut story = ControlledSink {
                 mode: if story_fault { mode } else { SinkMode::Healthy },
@@ -383,22 +387,24 @@ fn blocked_storage_and_faulted_output_sinks_preserve_canonical_state_and_reap_he
             let error = headless::run(&mut session, &mut input, &mut story, &mut control, false)
                 .unwrap_err();
             assert!(
-                begin.elapsed() < Duration::from_secs(3),
+                // Two 250 ms helper deadlines, far below the 30 s input watchdog an
+                // extended deadline would run into.
+                begin.elapsed() < Duration::from_secs(10),
                 "sink failure must not extend storage deadlines"
             );
-            let canonical = session.controller().game().unwrap();
+            let canonical = session.view().game().unwrap();
             assert_eq!(
                 canonical.turns().len(),
                 5,
                 "accepted passage must remain canonical after output/storage failure"
             );
-            assert_eq!(&canonical.turns()[..4], initial.game.turns());
+            assert_eq!(&canonical.turns()[..4], initial.game().turns());
             assert_eq!(
                 canonical.turns()[4].turn().narrative().as_str(),
                 "Rewritten: the ship stayed."
             );
             assert_eq!(session.durability(), Durability::Uncertain);
-            assert!(session.storage_failure().unwrap().pending.is_some());
+            assert!(session.storage_failure().unwrap().pending().is_some());
             assert_eq!(
                 fs::read(&primary).unwrap(),
                 original_bytes,

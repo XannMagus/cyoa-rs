@@ -24,7 +24,7 @@ fn missing_and_unsafe_storage_paths_are_errors_without_following_links() {
     let mut repo = LocalRepository::new(root.path().join("data")).unwrap();
     let token = CancellationSource::default().token();
     assert!(
-        repo.list(SavePage::new(None, 100).unwrap(), &token)
+        repo.list(SavePage::new(None, PageSize::new(100).unwrap()), &token)
             .unwrap()
             .entries
             .is_empty()
@@ -33,7 +33,9 @@ fn missing_and_unsafe_storage_paths_are_errors_without_following_links() {
     fs::create_dir(root.path().join("data")).unwrap();
     symlink(root.path(), root.path().join("data/saves")).unwrap();
     assert_eq!(
-        repo.create(snapshot(), &token).unwrap_err().visibility,
+        repo.create(snapshot(), &PreparedWriteEvidence::default(), &token)
+            .unwrap_err()
+            .visibility(),
         WriteVisibility::Unchanged
     );
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
@@ -44,7 +46,9 @@ fn atomic_create_replace_and_independent_writer_conflict_preserve_exact_backup()
     let root = tempfile::tempdir().unwrap();
     let mut repo = LocalRepository::new(root.path().join("data")).unwrap();
     let token = CancellationSource::default().token();
-    let first = repo.create(snapshot(), &token).unwrap();
+    let first = repo
+        .create(snapshot(), &PreparedWriteEvidence::default(), &token)
+        .unwrap();
     let dir = root.path().join("data/saves");
     let primary = dir.join(format!("{}.json", first.metadata.id.as_str()));
     let backup = dir.join(format!("{}.json.bak", first.metadata.id.as_str()));
@@ -70,7 +74,14 @@ fn atomic_create_replace_and_independent_writer_conflict_preserve_exact_backup()
         id: first.metadata.id.clone(),
         expected_stamp: first.stamp,
     };
-    let second = repo.replace(target, snapshot(), &token).unwrap();
+    let second = repo
+        .replace(
+            target,
+            snapshot(),
+            &PreparedWriteEvidence::default(),
+            &token,
+        )
+        .unwrap();
     assert_eq!(second.metadata.revision.get(), 2);
     assert_eq!(fs::read(&backup).unwrap(), old);
     assert_eq!(
@@ -81,10 +92,11 @@ fn atomic_create_replace_and_independent_writer_conflict_preserve_exact_backup()
                     expected_stamp: stale.stamp
                 },
                 snapshot(),
+                &PreparedWriteEvidence::default(),
                 &token
             )
             .unwrap_err()
-            .kind,
+            .kind(),
         StorageFailureKind::Conflict
     );
     assert_eq!(
@@ -96,10 +108,16 @@ fn atomic_create_replace_and_independent_writer_conflict_preserve_exact_backup()
         1
     );
     let listing = repo
-        .list(SavePage::new(None, 100).unwrap(), &token)
+        .list(SavePage::new(None, PageSize::new(100).unwrap()), &token)
         .unwrap();
     assert_eq!(listing.entries.len(), 1);
-    assert!(listing.entries[0].backup_available);
+    assert!(matches!(
+        listing.entries[0].status,
+        SaveListingStatus::Inspected {
+            backup: BackupCopy::Present,
+            ..
+        }
+    ));
     assert!(
         !dir.join(format!("{}.assets", second.metadata.id.as_str()))
             .exists()
@@ -111,13 +129,16 @@ fn corrupt_primary_never_rotates_over_a_good_backup_and_recovery_creates_a_new_s
     let root = tempfile::tempdir().unwrap();
     let mut repo = LocalRepository::new(root.path().to_path_buf()).unwrap();
     let token = CancellationSource::default().token();
-    let first = repo.create(snapshot(), &token).unwrap();
+    let first = repo
+        .create(snapshot(), &PreparedWriteEvidence::default(), &token)
+        .unwrap();
     repo.replace(
         SaveTarget {
             id: first.metadata.id.clone(),
             expected_stamp: first.stamp,
         },
         snapshot(),
+        &PreparedWriteEvidence::default(),
         &token,
     )
     .unwrap();
@@ -135,10 +156,11 @@ fn corrupt_primary_never_rotates_over_a_good_backup_and_recovery_creates_a_new_s
                 expected_stamp: codec::stamp(b"corrupt"),
             },
             snapshot(),
+            &PreparedWriteEvidence::default(),
             &token,
         )
         .unwrap_err();
-    assert!(matches!(error.kind, StorageFailureKind::Corrupt { .. }));
+    assert!(matches!(error.kind(), StorageFailureKind::Corrupt { .. }));
     assert_eq!(
         fs::read(&backup).unwrap(),
         good,
@@ -147,19 +169,25 @@ fn corrupt_primary_never_rotates_over_a_good_backup_and_recovery_creates_a_new_s
     let recovered = repo
         .load(&first.metadata.id, SaveCopy::Backup, &token)
         .unwrap();
-    let receipt = repo.create(recovered.snapshot, &token).unwrap();
+    let receipt = repo
+        .create(
+            recovered.snapshot,
+            &PreparedWriteEvidence::default(),
+            &token,
+        )
+        .unwrap();
     assert_ne!(receipt.metadata.id, first.metadata.id);
     assert_eq!(fs::read(&path).unwrap(), b"corrupt");
     fs::remove_file(&path).unwrap();
     let listing = repo
-        .list(SavePage::new(None, 100).unwrap(), &token)
+        .list(SavePage::new(None, PageSize::new(100).unwrap()), &token)
         .unwrap();
-    assert!(
-        listing
-            .entries
-            .iter()
-            .any(|e| e.id == first.metadata.id && e.status == SaveListingStatus::BackupOnly)
-    );
+    assert!(listing.entries.iter().any(|e| e.id == first.metadata.id
+        && e.status
+            == SaveListingStatus::Inspected {
+                primary: PrimaryCopy::Missing,
+                backup: BackupCopy::Present,
+            }));
 }
 
 #[test]
@@ -168,7 +196,9 @@ fn locks_survive_primary_replacement_and_hostile_entries_are_never_followed() {
     let root = tempfile::tempdir().unwrap();
     let mut repo = LocalRepository::new(root.path().into()).unwrap();
     let token = CancellationSource::default().token();
-    let receipt = repo.create(snapshot(), &token).unwrap();
+    let receipt = repo
+        .create(snapshot(), &PreparedWriteEvidence::default(), &token)
+        .unwrap();
     let dir = root.path().join("saves");
     let primary = dir.join(format!("{}.json", receipt.metadata.id.as_str()));
     let lock = dir.join(format!("{}.lock", receipt.metadata.id.as_str()));
@@ -181,11 +211,11 @@ fn locks_survive_primary_replacement_and_hostile_entries_are_never_followed() {
     assert_eq!(
         repo.load(&receipt.metadata.id, SaveCopy::Primary, &token)
             .unwrap_err()
-            .kind,
+            .kind(),
         StorageFailureKind::Busy
     );
     assert_eq!(
-        repo.list(SavePage::new(None, 100).unwrap(), &token)
+        repo.list(SavePage::new(None, PageSize::new(100).unwrap()), &token)
             .unwrap()
             .entries[0]
             .status,
@@ -199,6 +229,7 @@ fn locks_survive_primary_replacement_and_hostile_entries_are_never_followed() {
             expected_stamp: receipt.stamp,
         },
         snapshot(),
+        &PreparedWriteEvidence::default(),
         &token,
     )
     .unwrap();
@@ -236,6 +267,7 @@ fn locks_survive_primary_replacement_and_hostile_entries_are_never_followed() {
                     expected_stamp: codec::stamp(&bytes)
                 },
                 snapshot(),
+                &PreparedWriteEvidence::default(),
                 &token
             )
             .is_err()
@@ -264,10 +296,11 @@ fn listing_pages_report_corrupt_future_and_backup_only_without_rewriting_documen
     let mut repo = LocalRepository::new(root.path().into()).unwrap();
     let token = CancellationSource::default().token();
     for _ in 0..3 {
-        repo.create(snapshot(), &token).unwrap();
+        repo.create(snapshot(), &PreparedWriteEvidence::default(), &token)
+            .unwrap();
     }
     let rows = repo
-        .list(SavePage::new(None, 100).unwrap(), &token)
+        .list(SavePage::new(None, PageSize::new(100).unwrap()), &token)
         .unwrap()
         .entries;
     let dir = root.path().join("saves");
@@ -280,7 +313,9 @@ fn listing_pages_report_corrupt_future_and_backup_only_without_rewriting_documen
     let mut after = None;
     let mut statuses = vec![];
     loop {
-        let result = repo.list(SavePage::new(after, 1).unwrap(), &token).unwrap();
+        let result = repo
+            .list(SavePage::new(after, PageSize::new(1).unwrap()), &token)
+            .unwrap();
         assert_eq!(result.entries.len(), 1);
         statuses.push(result.entries[0].status.clone());
         after = result.next;
@@ -291,9 +326,20 @@ fn listing_pages_report_corrupt_future_and_backup_only_without_rewriting_documen
     assert_eq!(
         statuses,
         vec![
-            SaveListingStatus::Corrupt,
-            SaveListingStatus::FutureVersion { version: 2 },
-            SaveListingStatus::BackupOnly
+            SaveListingStatus::Inspected {
+                primary: PrimaryCopy::Corrupt,
+                backup: BackupCopy::Absent,
+            },
+            SaveListingStatus::Inspected {
+                primary: PrimaryCopy::FutureVersion {
+                    version: SaveFormatVersion::new(2).unwrap(),
+                },
+                backup: BackupCopy::Absent,
+            },
+            SaveListingStatus::Inspected {
+                primary: PrimaryCopy::Missing,
+                backup: BackupCopy::Present,
+            },
         ]
     );
     assert_eq!(fs::read(path(0)).unwrap(), b"bad");
@@ -308,7 +354,11 @@ fn disk_restore_cycles_preserve_original_limits_and_every_narrowed_snapshot() {
     let mut cases = PersistenceUseCases::new(repo);
     let token = CancellationSource::default().token();
     let receipt = cases
-        .save_game(SaveGame::Create(snapshot()), &token)
+        .save_game(
+            SaveGame::Create(snapshot()),
+            &PreparedWriteEvidence::default(),
+            &token,
+        )
         .unwrap();
     let current = Limits {
         max_major_events: MajorEventLimit::new(1).unwrap(),
@@ -328,7 +378,10 @@ fn disk_restore_cycles_preserve_original_limits_and_every_narrowed_snapshot() {
         .unwrap();
     assert!(loaded.changed_by_restore);
     let narrowed = loaded.stored.snapshot;
-    assert_eq!(narrowed.game.world().cast(), snapshot().game.world().cast());
+    assert_eq!(
+        narrowed.game().world().cast(),
+        snapshot().game().world().cast()
+    );
     let saved = cases
         .save_game(
             SaveGame::Replace {
@@ -338,6 +391,7 @@ fn disk_restore_cycles_preserve_original_limits_and_every_narrowed_snapshot() {
                 },
                 snapshot: narrowed.clone(),
             },
+            &PreparedWriteEvidence::default(),
             &token,
         )
         .unwrap();
@@ -352,19 +406,20 @@ fn disk_restore_cycles_preserve_original_limits_and_every_narrowed_snapshot() {
         )
         .unwrap()
         .stored
-        .snapshot;
+        .snapshot
+        .into_game();
     assert_eq!(
-        original.game.original_limits(),
-        snapshot().game.original_limits()
+        original.original_limits(),
+        snapshot().game().original_limits()
     );
-    for (before, after) in narrowed.game.turns().iter().zip(original.game.turns()) {
+    for (before, after) in narrowed.game().turns().iter().zip(original.turns()) {
         assert_eq!(
             before.summary().major_events().events(),
             after.summary().major_events().events()
         );
         assert_eq!(after.summary().major_events().limit().get(), 4);
     }
-    original.game.rewind(TurnCount::new(1).unwrap()).unwrap();
+    original.rewind(TurnCount::new(1).unwrap()).unwrap();
     let final_receipt = cases
         .save_game(
             SaveGame::Replace {
@@ -372,8 +427,9 @@ fn disk_restore_cycles_preserve_original_limits_and_every_narrowed_snapshot() {
                     id: saved.metadata.id.clone(),
                     expected_stamp: saved.stamp,
                 },
-                snapshot: original.clone(),
+                snapshot: SaveSnapshot::new(original.clone(), StorySource::Live).unwrap(),
             },
+            &PreparedWriteEvidence::default(),
             &token,
         )
         .unwrap();
@@ -386,7 +442,10 @@ fn disk_restore_cycles_preserve_original_limits_and_every_narrowed_snapshot() {
             &token,
         )
         .unwrap();
-    assert_eq!(inspected.snapshot, original);
+    assert_eq!(
+        inspected.snapshot,
+        SaveSnapshot::new(original, StorySource::Live).unwrap()
+    );
     // Each policy must also reach an actual generation after disk restoration,
     // then persist its accepted snapshot before the next policy is applied.
     use cyoa_application::generation::{StoryUseCases, TurnDirection};
@@ -425,15 +484,16 @@ fn disk_restore_cycles_preserve_original_limits_and_every_narrowed_snapshot() {
             )
             .unwrap()
             .stored
-            .snapshot;
-        assert_eq!(restored.game.world().cast(), snapshot().game.world().cast());
+            .snapshot
+            .into_game();
+        assert_eq!(restored.world().cast(), snapshot().game().world().cast());
         assert_eq!(
-            restored.game.original_limits(),
-            snapshot().game.original_limits()
+            restored.original_limits(),
+            snapshot().game().original_limits()
         );
         let request = GenerationTemplates::bundled()
             .unwrap()
-            .turn_request(&restored.game, None, false)
+            .turn_request(&restored, None, false)
             .unwrap();
         assert!(
             request
@@ -441,17 +501,11 @@ fn disk_restore_cycles_preserve_original_limits_and_every_narrowed_snapshot() {
                 .as_str()
                 .contains(&format!("at most {cap} major events"))
         );
-        generation
-            .take_turn(
-                &mut restored.game,
-                TurnDirection::Continue,
-                &token,
-                &mut |_| {},
-            )
+        restored = generation
+            .take_turn(restored, TurnDirection::Continue, &token, &mut |_| {})
             .unwrap();
         assert_eq!(
             restored
-                .game
                 .current_summary()
                 .major_events()
                 .events()
@@ -460,7 +514,7 @@ fn disk_restore_cycles_preserve_original_limits_and_every_narrowed_snapshot() {
                 .collect::<Vec<_>>(),
             expected_events
         );
-        for record in restored.game.turns() {
+        for record in restored.turns() {
             assert_eq!(record.summary().major_events().limit().get(), cap);
         }
         receipt = cases
@@ -470,8 +524,9 @@ fn disk_restore_cycles_preserve_original_limits_and_every_narrowed_snapshot() {
                         id: receipt.metadata.id.clone(),
                         expected_stamp: receipt.stamp,
                     },
-                    snapshot: restored.clone(),
+                    snapshot: SaveSnapshot::new(restored.clone(), StorySource::Live).unwrap(),
                 },
+                &PreparedWriteEvidence::default(),
                 &token,
             )
             .unwrap();
@@ -485,7 +540,8 @@ fn disk_restore_cycles_preserve_original_limits_and_every_narrowed_snapshot() {
             )
             .unwrap();
         assert_eq!(
-            stored.snapshot, restored,
+            stored.snapshot,
+            SaveSnapshot::new(restored.clone(), StorySource::Live).unwrap(),
             "each disk policy continuation retains all canonical fields"
         );
     }
@@ -509,8 +565,8 @@ fn hostile_unicode_titles_never_become_paths_and_retitle_preserves_the_slot_id()
         text::WorldTitle,
         world::{World, WorldOutline},
     };
-    fn retitle(mut snapshot: SaveSnapshot, title: &str) -> SaveSnapshot {
-        let game = &snapshot.game;
+    fn retitle(snapshot: SaveSnapshot, title: &str) -> SaveSnapshot {
+        let game = snapshot.game();
         let world = World::new(
             WorldOutline::new(
                 WorldTitle::new(title).unwrap(),
@@ -520,7 +576,7 @@ fn hostile_unicode_titles_never_become_paths_and_retitle_preserves_the_slot_id()
         )
         .select(game.selected_world().position())
         .unwrap();
-        snapshot.game = GameState::restore(
+        let game = GameState::restore(
             game.brief().clone(),
             world,
             game.style().clone(),
@@ -528,13 +584,15 @@ fn hostile_unicode_titles_never_become_paths_and_retitle_preserves_the_slot_id()
             RestoreLimits::Current(game.limits()),
             game.turns().to_vec(),
         );
-        snapshot
+        SaveSnapshot::new(game, snapshot.source()).unwrap()
     }
     let root = tempfile::tempdir().unwrap();
     let mut repo = LocalRepository::new(root.path().into()).unwrap();
     let token = CancellationSource::default().token();
     let hostile = retitle(snapshot(), "../../ 霧 🔥 / Story!?");
-    let first = repo.create(hostile.clone(), &token).unwrap();
+    let first = repo
+        .create(hostile.clone(), &PreparedWriteEvidence::default(), &token)
+        .unwrap();
     assert!(first.metadata.id.as_str().starts_with("story-"));
     assert_eq!(
         repo.load(&first.metadata.id, SaveCopy::Primary, &token)
@@ -550,6 +608,7 @@ fn hostile_unicode_titles_never_become_paths_and_retitle_preserves_the_slot_id()
                 expected_stamp: first.stamp,
             },
             changed,
+            &PreparedWriteEvidence::default(),
             &token,
         )
         .unwrap();

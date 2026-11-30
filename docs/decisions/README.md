@@ -7,6 +7,10 @@ Python alone cannot establish correctness for this project.
 
 ## Precedence and change procedure
 
+For domain vocabulary, see [GLOSSARY.md](../../GLOSSARY.md). For concise decision
+rationale and a mapping back to these contract IDs, see [the ADR index](../adr/README.md).
+These contracts remain the authority for precise behavior, coverage and remaining work.
+
 1. Explicit user decisions take precedence. Record new decisions here and in PLAN.
 2. These contracts and their required regressions override conflicting Calibre code,
    source notes, old plan sketches, and historical review recommendations.
@@ -33,6 +37,13 @@ prove every possible implementation correct. Review remains necessary for edits
 to the contracts, tests, or CI itself.
 
 ## Implemented contracts
+
+The [accepted 2026-10-30 decisions](2026-10-30-roleplay-and-session.md) specify
+session-ownership changes and pending expanded roleplay requirements. The
+2026-11-03 iso-functional cleanup implements the ownership move without those
+gameplay additions. Current implementations and required tests remain evidence
+of existing behavior; no future capability is claimed enforced. See that record for
+affected contract IDs and unresolved specification work.
 
 ### IDENTITY-001 Namesakes and exact world-record deduplication
 
@@ -71,13 +82,20 @@ whitespace-only input, CRLF, and Unicode. No blanket String-wrapper normalizatio
 Raw diagnostics are not proof of a valid StoryTurn. Evidence: `5050fb4`; the
 restoration tests also preserve audit records through state reconstruction.
 
+A `GenerationFailure`'s response is `Option<RawResponse>` (2026-10-05 review): `None`
+when no backend call was made (cancellation before dispatch, template rendering
+failure), and `Some` with exactly what was received after a call, an empty string
+included. The empty string was previously a sentinel for "no call", which made it
+indistinguishable from an empty backend body. `/diagnostics` prints
+`Candidate: none (no backend call was made)` for `None`.
+
 The payload and its transport diagnostics are separate concerns. `TransportDiagnostics`
 (`cyoa-application::diagnostics`) is a byte-backed (not `String`-backed) type retaining a
 subprocess's captured stdout/stderr separately, because a diagnostic stream may
 contain invalid UTF-8 and lossy display must never replace the retained bytes.
 `BackendError`'s `Cancelled`/`Unavailable`/`Timeout`/`Generation` variants each
 carry it, distinct from `Generation`'s `raw_response` (the actual structured
-payload). A real process boundary — `subprocess_fixture`, an ungated `[[bin]]`
+payload). A real process boundary — `subprocess_fixture`, a `[[bin]]` gated by `test-fixtures`
 of `cyoa-infrastructure` never wired into `cyoa-cli`'s command surface, driven
 by the test-only `FixtureBackend` in `tests/support/fixture_backend.rs` — proves
 CRLF, non-UTF-8 bytes, and exact quoted/Unicode payloads all survive
@@ -85,9 +103,9 @@ unmodified, and that the fixture's reported argv/stdin match exactly what its
 caller sent. Evidence: `cyoa-infrastructure/tests/backend_contract.rs`.
 `FixtureBackend`'s "no stdout at all" (`Unavailable`) versus "stdout present
 but the process still failed" (`Generation`) split on nonzero exit is this
-harness's own adapter policy, not yet production-owned code; Phase 1 item 3's
-process supervisor and item 4/5's vendor codecs are expected to adopt the same
-distinction, not a claim that a real `claude`/`codex` process already does.
+harness's own adapter policy. Production process outcomes and vendor event
+acceptance have separate supervisor and codec regressions; the fixture alone
+does not establish live CLI behavior.
 
 ### TEXT-002 Unicode lowercase is the matching policy
 
@@ -97,6 +115,15 @@ and `STRASSE` are distinct; `Straße` and `STRAẞE` match. World exact-record
 deduplication is equality of normalized fields, not case-insensitive name matching.
 This is an intentional, documented port difference, not a Unicode bug to fix from
 Python. A future policy change requires a migration/identity assessment.
+
+Generated-ID word characters follow Rust's `char::is_alphanumeric` (Alphabetic or
+Numeric), not Python's `str.isalnum` (user decision, 2026-10-05). Alphabetic includes
+Other_Alphabetic combining marks, so Indic vowel signs and Arabic harakat stay
+inside a word: `हिन्दी` → `हिन-दी` (the non-alphabetic virama still separates) and
+`مُحَمَّد` stays whole, where calibre yields `ह-न-द` and `م-ح-م-د`. Whole-word slugs
+are kept as more readable. Matching the Python categories would need a Unicode
+general-category crate in the domain. IDs persist once assigned, so saves are
+unaffected.
 
 ### STATE-001 Selection belongs to its world
 
@@ -122,9 +149,9 @@ delete established characters or reject an existing world using generation-only
 NPC/playable bounds. The bridge uses active settings. Evidence: `b5fe6c0`, `8e1860f`,
 `2e9ff93`, and the four restore integration tests.
 
-Before saves ship: persist original settings and validate selected position on load;
-test save/load with changed config and repeated rewind. Do not invent original
-metadata for old imports. Prompts and schema descriptions now use active limits, tested through application
+Saves persist original settings and validate the selected position on load, and
+save/load with changed config and repeated rewind are tested (Phase 2). Do not
+invent original metadata for old imports. Prompts and schema descriptions now use active limits, tested through application
 commands against both restore choices, not global defaults.
 
 ### CHAPTER-001 Later turns can retitle a chapter
@@ -144,18 +171,73 @@ Presentation drives application; infrastructure implements inward-owned ports;
 main wires concrete adapters. Application must not import concrete infrastructure
 or presentation. No vendor/terminal/serialization DTOs inside domain entities.
 The Bash architecture check covers workspace normal/dev/build dependencies and
-specified outer-layer dependencies. It does not prove absence of filesystem or
+allowlists domain/application external crates (2026-10-05: previously a denylist
+that would have admitted `serde`, `tempfile` or terminal crates). It does not prove absence of filesystem or
 process calls through std; those require code review.
+
+Remaining: TUI and export use cases, each behind inward ports with port-based tests.
+
+Iso-functional cleanup (2026-11-03): application owns canonical session admission,
+acceptance, autosave, recovery and final-save policy. Read-only `SessionView` and
+typed intents let library clients drive the same policy as the REPL. Domain owns
+the business generation/repository capabilities and checked save identity/snapshot
+values; application binds their associated reports, cancellation and opaque attempt
+types to its execution contracts. Infrastructure owns generation/storage runners
+and scoped blocking jobs; presentation owns syntax, signals and output draining.
+Application completion has no output-drain acknowledgement. A client integration
+test uses explicit helper configuration with no presentation dependency.
 
 Use lightweight CQRS as use cases arrive: commands change state, queries expose
 read-only views. No message bus, event sourcing, or duplicate types by convention.
 No concrete adapter types in use-case signatures. New use cases need port-based
 tests; the original Python module layout and old two-crate plan are not precedent.
 
+Port obligations live in port signatures (2026-10-05 review): `GameRepository`
+writes take the caller's required `AttemptObserver` sink and must publish the exact
+`PendingWrite` before their first disk mutation. It had been injected through
+repository constructors, which made the caller's factory generics depend on one
+adapter's crash-recovery needs and let a repository silently skip publication.
+Factories now build repositories with no evidence argument; the runner passes a
+fresh sink per request and keeps its own clone. Port-level tests cover sink
+forwarding (application), publication before the first mutation, and none on
+admission rejection (local repository).
+
+`main.rs` is composition only (2026-10-05 review): presentation option types build
+application commands (`ListOptions::query`, `InspectOptions::query`,
+`PlayOptions::{source, load}`) and report constraint drift as `UsageError`, not a
+panic. Presentation's interrupt flag drives the infrastructure scoped-job executor,
+which names its operation in failures; it had reported "authentication" for list,
+inspect and load. Each backend config owns its config-directory variable and
+default executable name.
+
+Repository queries (`load`, `list`) keep `&mut self` (2026-10-05 review, accepted):
+both concrete repositories own mutable resources even for reads, namely
+`LocalRepository`'s injectable `FileOps` fault seam and `SupervisedRepository`'s
+helper processes. Interior mutability only to advertise `&self` would hide that.
+Read-only intent is carried by the query types (`InspectSave`, `ListSaves`) and by
+the use cases, which never mutate the session. Unknown optional save fields reach
+application as opaque `UnrecognizedField` locations, display text that is never
+parsed, rather than raw strings.
+
+`TransportDiagnostics` stays in application with stdout/stderr channels (accepted,
+2026-10-05 review). It is vendor-neutral, byte-exact evidence that application
+carries but never interprets, and every transport today is a subprocess. A
+non-process transport would map its own evidence into the same two channels or
+extend the type then. The test-support fixture binaries now build only with the
+`test-fixtures` feature: the infrastructure crate enables it through a self
+dev-dependency, and the CLI's escargot builds request it, so a normal build no
+longer produces them.
+
 ### ARCH-002 Domain types establish invariants
 
 **Partial: constructors, generation mappings and save-boundary reconstruction
 checked; subsequent feature mappings pending.**
+
+Prepared save documents are private infrastructure payloads behind application's
+immutable `PendingWrite` handle (2026-11-03). Application can forward/compare
+attempt identity and metadata but has no encoded-byte accessor. Only the creating
+adapter recovers its private payload; foreign payloads fail repository validation.
+Compile-fail examples protect this boundary and read-only canonical views.
 Prefer domain newtypes over interchangeable primitives; aliases are semantic only.
 Use checked construction for constraints and enums/typestate for legal alternatives.
 Do not assume valid fields imply a valid aggregate. Keep fields private when
@@ -164,14 +246,44 @@ only CharacterDetails is validated. Option means legitimate absence, not a hidde
 mandatory empty string. Public accessors expose domain operations without requiring
 callers to know tuple storage. String declaration macros must name their purpose.
 
+Remaining: domain mappings for the TUI, export and calibre save import arrive with those features.
+
 Required tests include invalid constructors, independently typed values, selection
 ownership, and nonblank deltas; compile-fail tests complement runtime regressions.
+
+Use cases consume the aggregate they transform (2026-10-05 review, PLAN's
+consuming-transform rule): `StoryUseCases::take_turn` takes the `GameState` by value
+and returns the game with one more turn, or a `TurnFailure` holding the unchanged
+game. "State unchanged on error" is therefore something the caller receives, not
+something it must trust. The free `generation::rewind` and `StoryUseCases::rewind`
+wrappers, which mutated a caller's `&mut GameState`, are removed; rewind is the
+aggregate's own `GameState::rewind`.
+
+Persistence values are typed (2026-10-05 review): `PageSize` (1–100),
+`SaveFormatVersion` (positive), `SavedTurnCount`, and a listing `SaveSummary` with
+a real `WorldTitle`. A listing is either `Inspected { primary, backup }`, read
+under the slot lock like every other read, or `Busy`/`Unreadable`, which make no
+claim about either copy. "Backup only" is a `Missing` primary with a `Present`
+backup, so the former `BackupOnly` status can no longer contradict a separate
+`backup_available` flag. The helper's own copies of the demo length and the
+supported version now use `StorySource::admits` and `migrations::CURRENT`, and a
+zero version on the helper wire is a `WorkerFault`.
+
+`StorageFailure` has private fields (user decision, 2026-10-05). It is built with
+`new`, adjusted through consuming `with_*` methods, and read through accessors.
+`Replaced` visibility comes only from `replaced(pending)`, which takes the stamp
+from that write, or from `observed_replacement(receipt)` for a receipt with no
+write in hand. Attaching a different write to a replaced failure makes its
+outcome `Unknown`. The helper resolves a reply's claimed replacement against its
+own attempt when decoding, so a mismatched stamp never becomes a
+`StorageFailure` at all.
 `cyoa-infrastructure`'s `generation::wire` now maps calibre-shaped request/response
 DTOs into these domain types, colocated per struct (the `clocker` `TimeLogEntryDTO`
 pattern): blank wire strings map to `None`, `upcoming_events`' null-vs-empty
 distinction survives the mapping, incomplete generated characters are dropped
 rather than failing the whole cast, and an unrecognized `QuickActionKind` maps to
-`Other` rather than erroring. Save DTOs remain future work. Evidence:
+`Other` rather than erroring. Separate save DTOs validate stored history without
+applying tolerant model-output repair. Evidence:
 architecture/domain decisions in PLAN, `6290701`, and `wire_mapping`'s tests.
 
 Invalid telemetry policy (2026-09-25, Phase 1 item 2): a vendor-reported
@@ -199,7 +311,7 @@ review instruction, not consolidation itself. Evidence:
 
 ### PROMPTS-002 External templates and native structured output
 
-**Partial: configuration structure and instance rendering enforced; arbitrary user overrides and both-backend satisfaction pending.**
+**Partial: configuration structure and instance rendering enforced, and both backends satisfied the bundled schemas live; arbitrary user overrides pending.**
 `GenerationTemplates::bundled()` constructs the only public configuration entry
 point. Private source DTOs reject wrong types, missing and unknown keys. A checked
 style table has a first entry by construction; blank or duplicate keys, empty
@@ -208,6 +320,8 @@ compiled template has a per-call context; static variable checks include simple
 nested accesses and unexecuted branches. Representative limit contexts include
 zero NPCs and a playable minimum above five. Rendering still returns `Result`:
 representative checks cannot prove arbitrary data-dependent templates total.
+
+Remaining: arbitrary user template overrides (PROMPTS-003). Both backends satisfied the bundled structured-output schemas in their live headless gates (Codex 2026-10-02, Claude 2026-10-03).
 
 World, cast and turn requests obtain instructions, prompt and schema from the same
 instance. Named results use `Instructions` and `RenderedPrompt` instead of an
@@ -276,6 +390,22 @@ runtime) was considered and deliberately deferred: with only two backends,
 one `pub mod` line per backend is simpler than the complexity is worth;
 revisit only if a third backend joins.
 
+Vendor-neutral outcome plumbing is shared, not duplicated (2026-10-05 review):
+`backends::transport` maps supervisor outcomes to `BackendError` and runs the
+subscription preflight for both adapters. It takes the vendor name for wording,
+plus each adapter's own auth command and success predicate, and never inspects
+event shapes. Protocols, auth predicates, invocation and vendor-typed config
+(`ClaudeModel`/`CodexModel`, executables) stay per backend. The evidence-discard
+mutations for the shared mapping run against each backend's own real-boundary
+tests.
+
+Placement is checked mechanically (2026-10-05): `scripts/check_architecture.sh`
+fails when a vendor name appears in code of the shared modules (domain,
+application, `backend.rs`, `json.rs`, `generation/` outside each backend's own
+`backend_compat` file), and when `backend_compat/mod.rs` does more than register
+the two backends. Comments citing reference files are allowed. Before this, the
+"Enforced" status rested on behaviour tests of the current adapters only.
+
 Evidence: `backend_compat::claude_cli::adapt_schema` strips `claude -p
 --json-schema`'s rejected root `"$schema"` key (verified live,
 `01-claude-cli.md`'s "Verified test #3"), in its own file, registered by one
@@ -288,11 +418,14 @@ backend-specific finding too, not only schema generation.
 
 ### TOOLING-001 No Python tooling dependency
 
-**Partial: current checks use Bash/Rust; future additions require review.** Small
+**Partial: the shared game gate uses Bash/Rust; optional Floorplan tooling uses
+Node.js with explicit user authorization. Future additions require review.** Small
 checks use shell; larger tools use Rust. Copied Python is source reference only;
 tests must not execute it to establish project-specific expectations. CI and local
 verification use the same contract gate. Adding a Python interpreter or package as
 a build/test dependency violates this decision even if the source uses it.
+
+Remaining: nothing known; kept partial because each new tool is reviewed when it is added.
 
 ## Backend and product completion obligations
 
@@ -336,11 +469,13 @@ shipped live headless gates complete.**
 Claude and Codex are peers behind inward-owned ports, not primary and
 fallback. Use stateless calls and subscription auth; never silently switch to paid
 API auth. Test the shared contract against scripted and both concrete adapters.
-Each backend needs its own actual live evidence before "verified" or v1 completion;
-the other backend remains explicitly unverified when auth is unavailable. Optional
+Each backend needs its own actual live evidence before "verified" or a new backend release gate;
+any new unexercised behavior remains explicitly unverified when auth is unavailable. Optional
 list-price estimates are not subscription charges. CLI flag facts come from each
 reference file's evidence, not inference from the other vendor. No fabricated live
 tests and no credentials/network required by this contract gate.
+
+Remaining: future TUI acceptance on both backends; full Codex account/tool isolation is unverified (`reference/02-codex-cli.md`); `cyoa doctor` checks for both backends are not implemented.
 
 Codex step 4 verifies subscription auth at construction with `login status`, using
 the same executable/HOME/CODEX_HOME/PATH as generation. Unknown or conflicting
@@ -443,27 +578,63 @@ is not control data and stays tolerated, and `structured_output` keeps its own
 a control field is duplicated. A thirty-first mutation (`accept-last-duplicate-field`)
 protects it at the real-child boundary.
 
+Duplicate keys, both backends (user decision, 2026-10-05): the 2026-10-05 review
+found Codex still parsing each JSONL record into `serde_json::Value`, so
+`{"type":"turn.failed","type":"turn.completed"}` read as success. Strict where it is
+vital, tolerant elsewhere (user decision, 2026-10-06): duplicate keys reject a Codex
+record (`DuplicateField`, located at `$`, `$.item`, `$.error` or `$.usage`, any
+earlier candidate retained) only inside the control objects the profile
+interprets: the record and its `item`, `error` and `usage` objects. Duplicates in
+other metadata are tolerated, so minor CLI versions can add fields without
+breaking the adapter. A duplicated key in the model payload itself is
+`InvalidPayload`. Payload ambiguity is not vendor-specific, so the shared
+`GenerationResponse::from_json` also rejects duplicate keys for every backend,
+scripted and demo transports included. One shared strict parser
+(`cyoa-infrastructure/src/json.rs`) serves the adapters and the save codec.
+Codex and Claude both use the scoped `json::duplicate_key_location` check with their
+own control-object predicate. Claude's model-authored message content stays
+tolerated. Astra's mutation `accept-codex-duplicate-control` protects the Codex
+record path at the real-child boundary.
+
 ### PRODUCT-001 Standalone TUI, persistence, export, and image boundary
 
 **Partial: terminal-independent controller/worker, Linux headless/demo and
 persistence use cases/version-one codec, supervised local atomic storage and
 autosave/headless persistence and Phase 2 acceptance enforced; TUI and export
-pending.** Rust TUI and headless demo replace the Qt/calibre host. Keep vendor and
-filesystem work in adapters, one generation in flight, UI-owned canonical state,
+pending.** The Linux REPL is the implemented MVP replacing the Qt/calibre host. Keep vendor and
+filesystem work in adapters, one generation in flight, application-owned canonical state,
 worker progress messages, cancellable children, cached narrative wrapping. Do not
 hold a state mutex during a model call. Save atomically with backup and versioned
-migrations; Markdown/EPUB export are in v1, images are behind a disabled port in v1.
-Acceptance: scripted lifecycle/cancellation/state-unchanged-on-error tests, frozen
-save migrations, original-limit round trips, synthetic UI-event/cache tests, and
-export fixtures. PLAN retains the full build order and acceptance scenarios.
+migrations. TUI and Markdown/EPUB export are deferred capabilities; images remain
+behind a disabled port.
+Every save file is published by exactly one rename and so keeps one link: first
+create uses `RENAME_NOREPLACE`, and only where the filesystem rejects that flag
+does it fall back to a plain rename after the in-lock occupancy recheck. Never a
+hard-link fallback, which could leave a two-link primary that loading rejects
+(2026-10-05 review). Temps are named `.cyoa-<save-id>.*`; each write sweeps its
+own slot's leftovers under the slot lock (only the lock holder writes that slot's
+temps), best effort, never another slot's and never an unrecognized name.
+A demo snapshot never exceeds its scenario: `DemoScenarioId::passages` owns the
+length (harbour-v1: five), and `SaveSnapshot::new` is the only constructor, so the
+codec, the session and a startup load cannot hold an oversized demo snapshot. The
+limit had been the literal 5 in both the codec and presentation (2026-10-05 review).
+Implemented acceptance covers scripted lifecycle/cancellation/state-unchanged-on-error,
+version-one save reconstruction, synthetic migration dispatch and original-limit
+round trips. TUI rendering/cache tests and export fixtures become obligations when
+those deferred features are selected; they are not current enforcement claims.
 
-Controller/worker item 6 is implemented (2026-10-02) through presentation session
+Remaining: TUI and Markdown/EPUB export, with no selected implementation order;
+images stay behind the disabled port.
+
+Controller/worker item 6 was implemented (2026-10-02) through presentation session
 and real-thread tests, the unchanged Phase 0 fixture through the full runtime,
 and actual Claude/Codex adapters using synthetic real-child streams in CLI tests.
 Three presentation mutations protect stale acceptance, cancelled success and a
 second commit of a returned turn (34 total). This establishes no playable command,
 stdin/signal shutdown, saves, rendering cache or exports. Evidence:
 `reviews/2026-10-02-controller-worker/README.md`.
+The 2026-11-03 cleanup moves those policies/tests to application and execution/tests
+to infrastructure, preserving the assertions and handwritten mutation behaviors.
 
 Headless item 7 adds shipped `play --headless --backend claude|codex` and
 `play --headless --demo`, manual outline replacement, checked selection, one
@@ -501,6 +672,27 @@ sixteen observed direct children and workspaces disappeared. See
 
 ## Review discipline
 
+Repository review repairs (2026-10-05): registered real-child tests reject duplicate
+Codex keys in the record and its immediate `item`, `error` and `usage` control
+objects before interpreting fields (BACKENDS-001/ARCH-002). Decoded equal keys,
+including escaped spellings and repeated identical values, are ambiguous. Prior
+candidate/diagnostic bytes survive rejection and no payload is emitted. Unknown
+metadata subtrees and the model-authored text remain outside this control check.
+Claude auth preflight now uses a private typed status DTO, rejecting repeated
+`loggedIn`, `authMethod` and `apiProvider` keys before generation admission;
+unrelated status fields remain tolerated. Each scope predicate stays in its own
+adapter (ARCH-003); the duplicate-key traversal is the vendor-neutral
+`json::duplicate_key_location` helper both backends share (merged 2026-10-06).
+
+Linux input bounds measure each line's bytes including CR/LF delimiters when
+present, with a 64 KiB maximum; only an incomplete line is bounded by the entire buffered length.
+Read-ahead from later lines cannot reject a valid line (PRODUCT-001/STREAM-001).
+The public-binary regression exercises a preceding short line, valid near/exact
+limits, trailing buffered commands, EOF and actual oversized-line rejection.
+Three persistent mutations restore these defects, bringing the handwritten gate
+to 45 without changing the domain sweep. See the
+[repair record](../../reviews/2026-10-05-repository-review/repairs.md).
+
 Every implementation report names affected decision IDs and runs the gate. If a
 pending feature is implemented, add its regressions to the registry and change its
 coverage state in the same commit. Do not satisfy a requirement with an ignored
@@ -516,7 +708,7 @@ Generation-boundary follow-up (2026-09-24): ARCH-002 now also requires
 `WorldOutline`, before any cast exists. The boundary regression deserializes real
 JSON shapes, preserves distinct namesakes, removes exact records, selects the
 actual protagonist, and checks repaired IDs reach the opening prompt. This does
-not yet establish application orchestration or backend call counts.
+not by itself establish application orchestration or backend call counts.
 
 LIMITS-001 generation request policy: playable requests range from
 `max(3, min_playable_characters)` to `max(5, min_playable_characters)`; NPC requests
@@ -540,13 +732,15 @@ preserves the source boundary, not a backend tolerance workaround. Regressions
 also protect genuinely defaulted delta relationships/action kinds, nullable chapter
 titles, and omitted/null versus empty-list upcoming-event updates.
 
-Step 5 (2026-09-25): application-owned `StoryGenerator`, typed `TurnDirection`,
+Step 5 (2026-09-25; ownership updated 2026-11-03): domain-owned `StoryGenerator`, typed `TurnDirection`,
 `Generated<T>` and `GenerationFailure` isolate the domain-facing contract from
 JSON/template/backend types. `StoryUseCases` rejects pre-cancelled commands and
 commits only validated successful turns after checking cancellation again. A worker
-may operate on an owned snapshot; presentation must retain canonical state and
-never hold its lock during generation. Concurrency/stale-worker handling remains
-presentation work, not a guarantee provided by this synchronous use case.
+may operate on an owned snapshot; application retains canonical state without
+holding its lock during generation. The application session handles stale-worker
+acceptance separately from the synchronous use case. Successful and failed raw
+responses, provenance when available, and exact diagnostics remain execution
+evidence outside saved story state.
 
 The infrastructure `GenerationEngine` performs one transport call, decodes wire
 DTOs, and applies domain constructors. `ScriptedBackend` exercises that same path
@@ -555,11 +749,19 @@ retry, state equality on error, exact diagnostic bytes, no pre-cancel call, edit
 outline use, namesake preservation, repaired IDs in later prompts, exactly one
 opening identity instruction and no separate deduplication call. Active current
 and original restore policies reach prompts, schema descriptions and merged event
-caps. Persistence and live subprocess adapters remain pending.
+caps. Separate persistence and subprocess tests/evidence cover storage and concrete
+CLI boundaries.
 
 ### STREAM-001 Preview text never authorizes a state commit
 
-Controller slice (2026-10-02): presentation retains canonical state, tracks typed
+**Partial: scanner, scripted generation, vendor-neutral process supervision,
+Codex protocol decoding and Backend reconciliation, and offline Claude event
+decoding and Backend reconciliation, enforced, with a bounded live adapter run for
+each backend; controller/worker and Linux headless I/O acceptance enforced.**
+
+Remaining: future TUI preview rendering and cache; terminal I/O on non-Linux hosts is unsupported.
+
+Controller slice (2026-10-02; moved inward 2026-11-03): application retains canonical state, tracks typed
 request IDs/base revisions, and rejects stale, duplicate and cancelled terminal
 results. `tests/session.rs` checks full state preservation and separate failure
 evidence, lifecycle selection and snapshot replacement without a second commit.
@@ -602,10 +804,7 @@ resumed readers, exact Unicode/partial-write delivery, finite pumping, overflow,
 permanent stalls, cancellation independent of quit, and bounded final drain.
 The existing full-undrained-stderr regression and its behavioral mutation remain.
 
-**Partial: scanner, scripted generation, vendor-neutral process supervision,
-Codex protocol decoding and Backend reconciliation, and offline Claude event
-decoding and Backend reconciliation, enforced, with a bounded live adapter run for
-each backend; controller/worker and Linux headless I/O acceptance enforced.** `StreamingStringField` extracts only the requested root
+`StreamingStringField` extracts only the requested root
 string, across valid UTF-8 chunks. It is a preview scanner, not JSON validation.
 Escapes and surrogate pairs are decoded; lone surrogate halves become U+FFFD
 because Rust cannot represent them as scalar values. Truncated escape sequences
@@ -626,7 +825,7 @@ splits with independently known narrative text, cover escapes/nesting/surrogates
 and compare complete versus chunked committed state across 32 seeds. Failure after
 preview and cancellation during preview leave complete state unchanged. This does
 not verify CLI byte decoding, process killing/reaping, or vendor stream events;
-each concrete backend must gain those tests and live evidence in Phase 1.
+each concrete backend has separate process/codec tests and dated live evidence.
 
 Phase 1 item 3 (`cyoa-infrastructure/src/backends/process.rs`, Linux-tested)
 closes the "real subprocess framing and cancellation" gap above at the
@@ -703,41 +902,18 @@ state on failure and exact next-request context after rewind. This is evidence o
 scripted orchestration, not live backend behavior, persistence, prompt-override
 semantics or presentation cancellation. Those obligations keep their own statuses.
 
-Step 8 (2026-09-25): the shared contract gate now checks coverage declarations
-against the registry and runs eleven isolated behavioral mutations (see
-`scripts/mutations/manifest.json`). Each mutation names its owning decision and
-an exact registered test. A passing baseline is required; only that test's actual
-runtime failure counts as detection. Compiler failures, skipped/missing/different
-tests, stale patches and surviving mutants fail the gate. `test_mutation_outcome.sh`
-exercises the outcome checker with error, edge and nominal reports. IDENTITY-001
-now registers the real generation lifecycle as well as domain tests. ACCEPTANCE-001
-provides the composed story requirement. Domain, request, orchestration and live
-coverage are distinguished in `phase0-acceptance.md`; subprocess and persistence
-obligations remain open. These checks cannot stop an intentional rewrite of both
-contracts and assertions, so contract changes still require review.
+The shared gate checks registered-test presence, coverage declarations,
+architecture boundaries and all 45 handwritten mutations in
+`scripts/mutations/manifest.json`. Every mutation targets an actual registered
+behavioral test and any required assertion message. A passing baseline is required;
+stale patches, compiler failures, skipped/missing tests, unintended failures and
+survivors fail the gate. `test_mutation_outcome.sh` tests that outcome checker.
+Domain-only automated mutation testing remains separately required by TESTING-001.
 
-Codex adapter step 6 (2026-09-28) adds seven mutations, for eighteen total:
-ineligible messages, missing completion, conflicting terminals (BACKENDS-001),
-shared and peer schema adaptation leakage (ARCH-003), and candidate and diagnostic
-loss on application-visible timeout (BACKENDS-001). Each new mutant requires its
-specific assertion message in addition to the exact test and exit status, so a
-fixture/setup panic cannot count. Protocol tests check cleanup before rejection.
-Optional `CYOA_MUTATION_EVIDENCE_DIR` retains baseline/mutant/restored logs.
-These are offline adapter protections, not additional live-backend evidence.
-
-Claude adapter step 7 (2026-10-02) adds eleven mutations, for twenty-nine total,
-each bound to an exact registered test and a specific assertion message:
-preview forwarding from an uncorrelated block, block indices shared across
-messages (STREAM-001); ignoring `is_error`, accepting a stream with no result,
-accepting a duplicate result, a result overriding a nonzero exit, accepting
-non-subscription auth, and discarding candidate or diagnostic evidence on an
-application-visible timeout (BACKENDS-001); re-serializing `structured_output`
-(TEXT-001); and leaking the advisor suppression into shared instructions
-(ARCH-003). The first run of the last mutant **survived**: its test inspected only
-the world request while the patched line builds turn instructions, so the unit test
-now also covers the cast request and the composed acceptance test checks every
-request the child receives. All existing mutations remain; the patch for the Claude
-schema adapter still applies. Offline protections, not live-backend evidence.
+These are offline regression protections, not additional live-backend observations.
+Optional `CYOA_MUTATION_EVIDENCE_DIR` retains baseline, mutant and restored logs.
+Development traces and dated counts belong in the linked review records; current
+counts and targeted assertions belong in the manifest and registry.
 
 Review repair R4 (2026-09-25): transport diagnostics belong to
 `cyoa-application::diagnostics`, not domain text. Invalid outline/cast/turn responses
@@ -751,205 +927,7 @@ incorrect policy and is replaced with a failure assertion, per the authorized re
 repair. Cancellation state is authoritative; wake notifications are only an
 optimization and delayed callbacks cannot override an already-cancelled token.
 
-### Supervisor repair decisions (2026-09-25)
+## Implementation history
 
-STREAM-001/TEXT-001 require finite work per readiness iteration and capped capture
-on every exit path. Diagnostics retain exact available bytes up to each configured
-bound, with explicit `Complete` versus `Prefix` metadata; a prefix never invents a
-missing-byte count. Group shutdown precedes final capture. Observing exit must not
-reap/release the child's PID before signaling its group. Success requires verified
-reaping, complete input delivery and no fatal I/O/cleanup failure. Initiating and
-cleanup failures remain independently inspectable. The guard's best-effort Drop
-is only an unwinding backstop. Resource-owning capture/framer/supervisor methods
-implement these transitions; callers cannot bypass them through mutable buffers.
-See the [repair evidence](../../reviews/2026-09-25-supervisor-repairs/README.md).
-
-Cancellation wake registrations own their callback lifetime. Request-scoped
-subscriptions are removed on drop, releasing their pipe descriptors without
-waiting for source destruction. The flag is the source of truth. A callback panic
-does not skip later callbacks: notifications run outside the lock and the first
-panic resumes after all callbacks are attempted. Callbacks must finish promptly;
-deregistration cannot undo a callback already taken by concurrent cancellation.
-
-Each process request owns a unique scratch directory (`RequestWorkspace`, Unix
-mode 0700); the supervisor consumes its `ProcessSpec`, uses that cwd without
-changing global cwd, keeps prepared files through child cleanup and removes them
-on completion/unwinding. Normal directory-cleanup errors are observable. Tests
-must confirm actual PID disappearance, including timeout, through kernel liveness
-checks; absence of `/proc` is not evidence of cleanup. The exercised platform is
-Linux; other waitid-capable Unix builds remain unverified, and platforms without
-that primitive return `Unsupported`.
-
-The process gate also retains seven STREAM-001 mutations alongside the four
-Phase 0 mutations. The wake mutation disables registration while holding the pipe
-writer open, so neither a byte nor EOF can wake the poll; an isolated long-poll
-test distinguishes the wake from periodic token checks. Production correctness
-checks must never be removed simply to make a redundant mechanism testable.
-
-### Phase 2 step 1 reconstruction evidence (2026-10-04)
-
-`WorldCast::restore` now checks an established cast without applying generation
-NPC caps or playable minimums. It rejects an empty playable role and exact duplicate
-records within each role instead of silently changing saved positions. Distinct
-namesakes and role order remain intact, and selection still uses `World::select`.
-Registered core regressions cover these ARCH-002/STATE-001/LIMITS-001/IDENTITY-001
-obligations. `WorldCast::new` retains its generation behavior. Save DTO mapping,
-disk round trips and user-facing persistence remain pending; this constructor
-alone does not establish them.
-
-### Phase 2 step 2 save-boundary and application evidence (2026-10-04)
-
-Application-owned persistence values, repository ports and `PersistenceUseCases`
-now separate save commands from load-policy application and read-only list/inspect
-queries (ARCH-001/002). Fake repositories establish one call per operation, no
-automatic retries, preservation of storage visibility/pending/cleanup evidence,
-pre-cancel admission, post-read cancellation and durable-write receipts. Loading
-applies the selected current/original policy without writing automatically;
-a later presentation coordinator must persist accepted policy changes.
-
-Infrastructure's separate version-one save DTOs/codec reject duplicate JSON keys,
-wrong known-field types, missing required values, invalid metadata and lossy
-text/event/action/cast reconstruction. Unknown optional fields are reported and
-omitted on re-save. Only version one is supported; private synthetic migration
-chains test dispatch mechanics without inventing legacy format support. UTC
-metadata uses checked millisecond precision (finer clock precision rounds down);
-write revision and exact-byte SHA-256 stamps establish ordering/conflict evidence,
-not the clock. Files are bounded to 64 MiB including their final newline.
-
-Registered round trips use independent minimal/full/additive fixtures and actual
-scripted generation through failure, cancellation, rewind and the next request.
-Selection, role order/namesakes/stable IDs, Unicode-lowercase distinctions,
-chapter markers/retitles, null/empty updates, flat styles, observed provenance,
-zero-versus-absent list-price estimates and exact raw/trace audit text survive
-(STATE-001, IDENTITY-001/002, TEXT-001/002, CHAPTER-001). Snapshot memory remains
-authoritative without delta replay. Repeated codec cycles narrow every snapshot,
-preserve original settings, then restore original settings without resurrecting
-lost events or applying generation-only cast bounds (LIMITS-001).
-
-These are application/codec checks for PRODUCT-001, not filesystem durability,
-process/helper acceptance, autosave or headless persistence. Those remain S3–S7.
-The existing mutation gates and domain-only scope remain intact. See
-`reviews/2026-10-04-persistence-s2/README.md` for commands, observed failures,
-verification and the acceptance-scope audit.
-
-### Phase 2 step 3 local storage evidence (2026-10-04)
-
-LocalRepository implements the inward port with Linux directory-relative no-follow
-reads, checked entry ownership/link/type, stable nonblocking locks, exact-byte
-optimistic conflict checks, bounded paging and atomic primary/backup replacement.
-New file/backup sync and backup directory sync precede primary replacement; only
-final directory sync authorizes a receipt. Post-replacement failure preserves
-visibility and exact prepared bytes for reconciliation. Corrupt primary never
-rotates into a good backup. Explicit recovery creates a fresh slot. Registered
-real-file and private fault regressions enforce PRODUCT-001/TEXT-001/ARCH-001;
-repeated disk restore cycles also cover LIMITS-001. See
-`reviews/2026-10-04-persistence-s3/README.md`. This is blocking adapter evidence,
-not supervised helper execution, autosave or headless persistence (S4–S7).
-
-### Phase 2 step 4 supervised storage evidence (2026-10-04)
-
-SupervisedRepository executes bounded, strictly typed private helper requests
-through the existing vendor-neutral process supervisor. The internal binary
-entrypoint precedes Clap/auth, uses no ambient child environment, and owns a
-private scratch cwd. Reply candidates cannot override child failure, cancellation,
-timeout, output bounds or cleanup failure. Mutating failures retain exact prepared
-identity; lost replies reconcile rather than create another slot. The unchanged
-GameRepository port is still inward-owned. Replacement needs a read-only preparation
-child to obtain the revision missing from SaveTarget, then one mutating child under
-the same operation deadline; this ordinary S4 scheduling refinement is documented
-in the plan. The worker publishes retry evidence before a mutating helper launches.
-
-Presentation StorageRunner accepts owned commands/queries and request/revision
-keys. It never performs JSON/disk work or joins a live thread during polling.
-Preparation and terminal events remain separate; panic before preparation is
-Unchanged, panic after preparation retains Unknown and the token. Closing/dropping
-cancels and joins supervised work without a detached writer. Registry entries under
-PRODUCT-001/STREAM-001 cover real binary CRUD, fixture child cancellation/deadlines/
-reply loss and kernel PID disappearance, process-kill crash-window file observations,
-lock release, reconciliation, worker spawn/panic/close and strict protocol admission.
-No headless/autosave coordination or Phase 2 completion is claimed (S5–S7).
-See `reviews/2026-10-04-persistence-s4/README.md` for the scope audit and gate.
-
-### Phase 2 step 5 canonical coordination evidence (2026-10-04)
-
-PersistedSession now coordinates the generation runtime with the storage runner
-through inward ports (PRODUCT-001/STREAM-001/LIMITS-001). Typed accepted turn
-changes trigger autosaves; previews, outlines, casts, failed/cancelled/stale results
-never save a turn. Initial selection saves zero-turn state before one deferred
-opening. Dirty/Uncertain failure preserves canonical state and blocks generation;
-storage retry reconciles exact prepared identity without recommitting/regenerating.
-Save-copy binds only on success and a failed copy retains an earlier uncertain
-attempt. Load advances existing revision/request counters, preserves the old
-session on failure, checks source compatibility, and persists policy changes or
-backup recovery into a fresh slot. Shutdown joins generation before final storage,
-lets an active durable write satisfy quit, cancels read-only work, reserves counter
-capacity and bounds the final attempt. Worker panic remains an exit failure even
-when quit precedes polling its completion. Both error views remain independent.
-
-Port-based tests, private stale/counter tests, session restore admission and actual
-shipped-helper primary/backup observations are registered. The full shared gate
-passed; see `reviews/2026-10-04-persistence-s5/README.md`. Public headless commands
-and output/shutdown composition remain S6; complete Phase 2 fault/mutation
-acceptance remains S7. No new live backend claim or schema/prompt change.
-
-### Phase 2 step 6 public headless persistence evidence (2026-10-04)
-
-Public list/inspect are credential-free, and startup resume validates the save,
-explicit current/original policy and Live/Demo source before vendor resolution
-or authentication. Only admitted sessions persist restore-policy changes. Both
-backend fixtures create and resume live saves under the peer backend, retaining
-original records and captured future context (BACKENDS-001/ACCEPTANCE-001).
-Demo resumes select by committed count, preserve all five passages through
-consumed-result cancellation/retry and rewind, and reject source/scenario/version/
-excess-count mismatches without inference or vendor fallback.
-
-The headless driver now uses the canonical persistence coordinator for autosave,
-/save, /save-copy, /list, /load, /rewind and final save. Zero-turn resumed games wait
-for explicit opening; backup recovery creates a fresh slot and preserves both
-original files. Successful load clears edits; failed load preserves them. Storage
-evidence is separate from generation diagnostics. The same finite output queues
-and absolute final drain remain, after both owned workers finish. Input/output
-errors still save canonical state and remain errors; controlled silent helpers
-prove input responsiveness, two-attempt shutdown bounds and actual PID reaping.
-Selection reserves its opening request/revision capacity before canonical change.
-Every existing play test has a temporary data root, with story/cleanup/output
-assertions retained and actual five-turn save/audit bytes also checked.
-
-These PRODUCT-001/STREAM-001/BACKENDS-001/ACCEPTANCE-001 regressions are registered.
-The S6 evidence audit is `reviews/2026-10-04-persistence-s6/README.md`. S7's full
-composed fault acceptance and focused persistence mutations remain pending;
-Phase 2 completion, TUI, exports and prompt overrides are not claimed. Backend
-schema/prompt/protocol code and live verification records are unchanged.
-
-### Phase 2 step 7 acceptance and mutation evidence (2026-10-05)
-
-The A1–A12 audit now records executable domain, codec, application, local-file,
-helper, coordinator and public binary evidence separately. The full generated
-story is saved to actual atomic files, reloaded, rewound, saved/reloaded and
-continued with exact request/state/audit and previous-byte backup assertions.
-Both restore policies additionally reach captured generation prompts/schema,
-accepted snapshots and subsequent disk inspection. Original settings and every
-snapshot remain authoritative (LIMITS-001/STATE-001/TEXT-001/IDENTITY-001/002/
-CHAPTER-001/ACCEPTANCE-001).
-
-Explicit binary backup recovery covers corrupt, future-version and missing
-primaries without rewriting the originals. Accepted-turn shutdown combines
-blocked mutating helpers with broken/full stdout and stderr, retaining canonical
-state, exact previous primary bytes, current+final write bounds and actual reaping
-of every preparation/write child. Real backend-fixture quit/EOF/cancellation/input
-and broken-output regressions now also inspect the final save (PRODUCT-001/
-STREAM-001/BACKENDS-001).
-
-Five additional isolated mutations protect stale storage acceptance, autosaving
-unaccepted results, rotating corrupt primary bytes, marking post-replacement
-failure clean and retrying inference after save failure. All 42 handwritten
-mutations require their exact registered tests; the five new entries additionally
-require specific assertion messages. Compiler/setup errors and stale patches
-remain gate failures. The existing domain-only automated scope is unchanged.
-
-Phase 2 is complete on the exercised Linux platform. Physical power-loss behavior
-on arbitrary filesystems is not inferred from process-kill tests. Only save v1 is
-supported; imports and future migrations, TUI, exports, images and arbitrary
-prompt overrides remain later work. LIMITS-001 is now enforced by its actual
-complete restore coverage; PRODUCT-001 remains partial for TUI/export. See
-`reviews/2026-10-05-persistence-s7/README.md` for the requirement audit and checks.
+Dated evidence for the supervisor repairs and each Phase 2 step lives in
+[history.md](history.md), unedited. Current contract text above supersedes it.

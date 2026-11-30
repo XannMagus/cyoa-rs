@@ -1,6 +1,9 @@
 //! CLI intent only; the composition root selects concrete adapters.
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use cyoa_application::persistence::{LoadGame, SaveCopy, SaveId, SavePage};
+use cyoa_application::persistence::{
+    DemoScenarioId, InspectSave, ListSaves, LoadGame, PageSize, SaveCopy, SaveId, SavePage,
+    StorySource,
+};
 use cyoa_core::{
     game::TurnCount,
     limits::{Limits, RestoreLimits},
@@ -39,6 +42,12 @@ fn absolute_path(value: &str) -> Result<PathBuf, String> {
         Err("--data-dir must be an absolute path".into())
     }
 }
+fn page_size(value: &str) -> Result<PageSize, String> {
+    value
+        .parse::<u8>()
+        .map_err(|e| e.to_string())
+        .and_then(|size| PageSize::new(size).map_err(|e| e.to_string()))
+}
 fn save_id(value: &str) -> Result<SaveId, String> {
     SaveId::new(value).map_err(|e| e.to_string())
 }
@@ -46,8 +55,8 @@ fn save_id(value: &str) -> Result<SaveId, String> {
 pub struct ListOptions {
     #[arg(long, value_parser = save_id)]
     pub after: Option<SaveId>,
-    #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u8).range(1..=100))]
-    pub limit: u8,
+    #[arg(long, default_value = "100", value_parser = page_size)]
+    pub limit: PageSize,
 }
 #[derive(Debug, Args)]
 pub struct InspectOptions {
@@ -69,7 +78,7 @@ impl LimitsChoice {
         }
     }
 }
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum BackendChoice {
     Claude,
     Codex,
@@ -105,8 +114,74 @@ pub struct PlayOptions {
     pub backup: bool,
 }
 
+/// A combination Clap's declared constraints should have rejected. Returned
+/// instead of panicking, so a constraint drift is a usage error, not a crash.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct UsageError(&'static str);
+
+/// Where play takes its story from: the credential-free demo or one backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaySource {
+    Demo,
+    Backend(BackendChoice),
+}
+impl PlaySource {
+    pub fn story_source(self) -> StorySource {
+        match self {
+            Self::Demo => StorySource::Demo {
+                scenario: DemoScenarioId::HarbourV1,
+            },
+            Self::Backend(_) => StorySource::Live,
+        }
+    }
+}
+fn copy(backup: bool) -> SaveCopy {
+    if backup {
+        SaveCopy::Backup
+    } else {
+        SaveCopy::Primary
+    }
+}
+impl ListOptions {
+    pub fn query(&self) -> ListSaves {
+        ListSaves {
+            page: SavePage::new(self.after.clone(), self.limit),
+        }
+    }
+}
+impl InspectOptions {
+    pub fn query(self) -> InspectSave {
+        InspectSave {
+            id: self.id,
+            copy: copy(self.backup),
+        }
+    }
+}
+impl PlayOptions {
+    pub fn source(&self) -> Result<PlaySource, UsageError> {
+        match (self.demo, self.backend) {
+            (true, None) => Ok(PlaySource::Demo),
+            (false, Some(backend)) => Ok(PlaySource::Backend(backend)),
+            _ => Err(UsageError("choose exactly one of --backend and --demo")),
+        }
+    }
+    /// The explicit startup load, if one was requested.
+    pub fn load(&self) -> Result<Option<LoadGame>, UsageError> {
+        match (&self.load, self.limits) {
+            (None, None) => Ok(None),
+            (Some(id), Some(limits)) => Ok(Some(LoadGame {
+                id: id.clone(),
+                copy: copy(self.backup),
+                limits: limits.policy(),
+            })),
+            _ => Err(UsageError("--load and --limits must be given together")),
+        }
+    }
+}
+
 pub enum PersistenceCommand {
-    Save { copy: bool },
+    Save(cyoa_application::session_persistence::SaveSlot),
     List(SavePage),
     Load(LoadGame),
     Rewind(TurnCount),
@@ -128,20 +203,19 @@ pub fn persistence_command(line: &str) -> Option<Result<PersistenceCommand, Stri
     let result = match command {
         "/save" | "/save-copy" => {
             if words.len() == 1 {
-                Ok(PersistenceCommand::Save {
-                    copy: command == "/save-copy",
-                })
+                Ok(PersistenceCommand::Save(if command == "/save-copy" {
+                    cyoa_application::session_persistence::SaveSlot::NewCopy
+                } else {
+                    cyoa_application::session_persistence::SaveSlot::Current
+                }))
             } else {
                 Err("/save and /save-copy take no arguments".into())
             }
         }
         "/list" => match words.as_slice() {
-            [_] => Ok(PersistenceCommand::List(
-                SavePage::new(None, 100).expect("valid page"),
-            )),
-            [_, id] => save_id(id).map(|id| {
-                PersistenceCommand::List(SavePage::new(Some(id), 100).expect("valid page"))
-            }),
+            [_] => Ok(PersistenceCommand::List(SavePage::new(None, PageSize::MAX))),
+            [_, id] => save_id(id)
+                .map(|id| PersistenceCommand::List(SavePage::new(Some(id), PageSize::MAX))),
             _ => Err("Usage: /list [AFTER_ID]".into()),
         },
         "/rewind" => match words.as_slice() {
@@ -157,11 +231,7 @@ pub fn persistence_command(line: &str) -> Option<Result<PersistenceCommand, Stri
             .map(|v| {
                 PersistenceCommand::Load(LoadGame {
                     id: v.id,
-                    copy: if v.backup {
-                        SaveCopy::Backup
-                    } else {
-                        SaveCopy::Primary
-                    },
+                    copy: copy(v.backup),
                     limits: v.limits.policy(),
                 })
             })

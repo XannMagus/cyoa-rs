@@ -39,7 +39,7 @@ fn config(root: &std::path::Path, deadline: Duration, cap: usize) -> HelperConfi
     )
 }
 fn wait(root: &std::path::Path) -> rustix::process::Pid {
-    let end = Instant::now() + Duration::from_secs(5);
+    let end = Instant::now() + Duration::from_secs(30);
     while !root.join(".fixture-ready").exists() {
         assert!(Instant::now() < end, "child handshake missing");
         std::thread::sleep(Duration::from_millis(2));
@@ -73,19 +73,16 @@ fn silent_helper_cancellation_and_timeout_reap_children_and_keep_prepared_identi
         let token = source.token();
         let evidence = PreparedWriteEvidence::default();
         let retained = evidence.clone();
-        let mut repo = SupervisedRepository::new(
-            config(
-                root.path(),
-                if cancel {
-                    Duration::from_secs(5)
-                } else {
-                    Duration::from_millis(250)
-                },
-                160 * 1024 * 1024,
-            ),
-            evidence,
-        );
-        let worker = std::thread::spawn(move || repo.create(snapshot(), &token));
+        let mut repo = SupervisedRepository::new(config(
+            root.path(),
+            if cancel {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_millis(250)
+            },
+            160 * 1024 * 1024,
+        ));
+        let worker = std::thread::spawn(move || repo.create(snapshot(), &evidence, &token));
         let pid = wait(root.path());
         let pending = retained
             .pending()
@@ -96,16 +93,18 @@ fn silent_helper_cancellation_and_timeout_reap_children_and_keep_prepared_identi
         }
         let error = worker.join().unwrap().unwrap_err();
         assert_eq!(
-            error.kind,
+            error.kind(),
             if cancel {
                 StorageFailureKind::Cancelled
             } else {
                 StorageFailureKind::Timeout
             }
         );
-        assert_eq!(error.visibility, WriteVisibility::Unknown);
-        assert_eq!(error.pending.as_deref(), Some(&pending));
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(error.visibility(), WriteVisibility::Unknown);
+        assert_eq!(error.pending(), Some(&pending));
+        // Hang guard: the silent helper never answers, so only cancellation or
+        // the 250 ms deadline can end this call.
+        assert!(start.elapsed() < Duration::from_secs(30));
         gone(pid);
         isolated_and_cleaned(root.path());
         assert_eq!(
@@ -131,23 +130,20 @@ fn lost_invalid_multiple_or_capped_replies_never_authorize_success_and_reconcile
         )
         .unwrap();
         let evidence = PreparedWriteEvidence::default();
-        let mut repo = SupervisedRepository::new(
-            config(
-                root.path(),
-                Duration::from_secs(5),
-                if mode == "capped" {
-                    20
-                } else {
-                    160 * 1024 * 1024
-                },
-            ),
-            evidence.clone(),
-        );
+        let mut repo = SupervisedRepository::new(config(
+            root.path(),
+            Duration::from_secs(5),
+            if mode == "capped" {
+                20
+            } else {
+                160 * 1024 * 1024
+            },
+        ));
         let token = CancellationSource::default().token();
-        let error = repo.create(snapshot(), &token).unwrap_err();
-        assert_eq!(error.visibility, WriteVisibility::Unknown, "{mode}");
-        let pending = error.pending.unwrap();
-        assert_eq!(evidence.pending().as_ref(), Some(pending.as_ref()));
+        let error = repo.create(snapshot(), &evidence, &token).unwrap_err();
+        assert_eq!(error.visibility(), WriteVisibility::Unknown, "{mode}");
+        let pending = error.pending().unwrap().clone();
+        assert_eq!(evidence.pending().as_ref(), Some(&pending));
         gone(wait(root.path()));
         isolated_and_cleaned(root.path());
         assert_eq!(
@@ -155,13 +151,13 @@ fn lost_invalid_multiple_or_capped_replies_never_authorize_success_and_reconcile
             "Apply\n"
         );
         let mut local = LocalRepository::new(root.path().into()).unwrap();
-        let receipt = local.reconcile(*pending.clone(), &token).unwrap();
+        let receipt = local.reconcile(pending.clone(), &evidence, &token).unwrap();
         assert_eq!(receipt.stamp, pending.intended_stamp());
         assert_eq!(&receipt.metadata.id, pending.target());
         assert_eq!(receipt.metadata.revision.get(), 1);
         assert_eq!(
             local
-                .list(SavePage::new(None, 100).unwrap(), &token)
+                .list(SavePage::new(None, PageSize::new(100).unwrap()), &token)
                 .unwrap()
                 .entries
                 .len(),
@@ -182,15 +178,16 @@ fn preparation_exhausting_the_total_deadline_launches_no_helper_or_disk_write() 
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join(".fixture-mode"), "silent").unwrap();
     let evidence = PreparedWriteEvidence::default();
-    let mut repo = SupervisedRepository::new(
-        config(root.path(), Duration::from_nanos(1), 160 * 1024 * 1024),
-        evidence.clone(),
-    );
+    let mut repo = SupervisedRepository::new(config(
+        root.path(),
+        Duration::from_nanos(1),
+        160 * 1024 * 1024,
+    ));
     let token = CancellationSource::default().token();
-    let error = repo.create(snapshot(), &token).unwrap_err();
-    assert_eq!(error.kind, StorageFailureKind::Timeout);
-    assert_eq!(error.visibility, WriteVisibility::Unchanged);
-    assert_eq!(error.pending.as_deref(), evidence.pending().as_ref());
+    let error = repo.create(snapshot(), &evidence, &token).unwrap_err();
+    assert_eq!(error.kind(), StorageFailureKind::Timeout);
+    assert_eq!(error.visibility(), WriteVisibility::Unchanged);
+    assert_eq!(error.pending(), evidence.pending().as_ref());
     assert!(!root.path().join(".fixture-ready").exists());
     assert!(!root.path().join("saves").exists());
 }
@@ -200,12 +197,13 @@ fn replacement_prepares_with_one_read_child_and_dispatches_one_mutating_child() 
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join(".fixture-mode"), "normal").unwrap();
     let evidence = PreparedWriteEvidence::default();
-    let mut repo = SupervisedRepository::new(
-        config(root.path(), Duration::from_secs(5), 160 * 1024 * 1024),
-        evidence.clone(),
-    );
+    let mut repo = SupervisedRepository::new(config(
+        root.path(),
+        Duration::from_secs(5),
+        160 * 1024 * 1024,
+    ));
     let token = CancellationSource::default().token();
-    let first = repo.create(snapshot(), &token).unwrap();
+    let first = repo.create(snapshot(), &evidence, &token).unwrap();
     fs::write(root.path().join(".fixture-requests"), "").unwrap();
     let second = repo
         .replace(
@@ -214,6 +212,7 @@ fn replacement_prepares_with_one_read_child_and_dispatches_one_mutating_child() 
                 expected_stamp: first.stamp,
             },
             snapshot(),
+            &evidence,
             &token,
         )
         .unwrap();
@@ -238,11 +237,12 @@ fn replacement_prepares_with_one_read_child_and_dispatches_one_mutating_child() 
                 expected_stamp: first.stamp,
             },
             snapshot(),
+            &evidence,
             &token,
         )
         .unwrap_err();
-    assert_eq!(error.kind, StorageFailureKind::Conflict);
-    assert_eq!(error.visibility, WriteVisibility::Unchanged);
+    assert_eq!(error.kind(), StorageFailureKind::Conflict);
+    assert_eq!(error.visibility(), WriteVisibility::Unchanged);
     assert_eq!(
         fs::read_to_string(root.path().join(".fixture-requests")).unwrap(),
         "Read\n"

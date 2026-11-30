@@ -138,7 +138,7 @@
     "package": "cyoa-infrastructure",
     "target": "codex_backend",
     "test": "application_receives_complete_candidate_and_diagnostics_on_adapter_timeout",
-    "file": "cyoa-infrastructure/src/backends/codex_cli/adapter.rs",
+    "file": "cyoa-infrastructure/src/backends/transport.rs",
     "failure_contains": "candidate evidence regression"
   },
   {
@@ -147,7 +147,7 @@
     "package": "cyoa-infrastructure",
     "target": "codex_backend",
     "test": "application_receives_complete_candidate_and_diagnostics_on_adapter_timeout",
-    "file": "cyoa-infrastructure/src/backends/codex_cli/adapter.rs",
+    "file": "cyoa-infrastructure/src/backends/transport.rs",
     "failure_contains": "diagnostic evidence regression"
   },
   {
@@ -237,7 +237,7 @@
     "package": "cyoa-infrastructure",
     "target": "claude_backend",
     "test": "application_receives_candidate_and_diagnostics_on_adapter_timeout",
-    "file": "cyoa-infrastructure/src/backends/claude_cli/adapter.rs",
+    "file": "cyoa-infrastructure/src/backends/transport.rs",
     "failure_contains": "diagnostic evidence regression"
   },
   {
@@ -270,10 +270,10 @@
   {
     "id": "accept-stale-worker-result",
     "decision": "STREAM-001",
-    "package": "cyoa-presentation",
+    "package": "cyoa-application",
     "target": "session",
     "test": "stale_and_duplicate_completions_never_replace_current_state",
-    "file": "cyoa-presentation/src/session.rs",
+    "file": "cyoa-application/src/session.rs",
     "failure_contains": "stale completion regression"
   },
   {
@@ -282,16 +282,16 @@
     "package": "cyoa-cli",
     "target": "controller_backends",
     "test": "both_joined_adapter_successes_are_rejected_if_cancel_wins_acceptance",
-    "file": "cyoa-presentation/src/session.rs",
+    "file": "cyoa-application/src/session.rs",
     "failure_contains": "cancelled success regression"
   },
   {
     "id": "commit-worker-turn-twice",
     "decision": "STREAM-001",
-    "package": "cyoa-presentation",
+    "package": "cyoa-application",
     "target": "session",
     "test": "stale_and_duplicate_completions_never_replace_current_state",
-    "file": "cyoa-presentation/src/session.rs",
+    "file": "cyoa-application/src/session.rs",
     "failure_contains": "double commit regression"
   },
   {
@@ -324,19 +324,19 @@
   {
     "id": "accept-stale-storage-receipt",
     "decision": "STREAM-001",
-    "package": "cyoa-presentation",
+    "package": "cyoa-application",
     "target": "lib",
-    "test": "persistence::tests::stale_duplicate_or_wrong_revision_storage_receipts_never_clean_or_rebind",
-    "file": "cyoa-presentation/src/persistence.rs",
+    "test": "session_persistence::tests::stale_duplicate_or_wrong_revision_storage_receipts_never_clean_or_rebind",
+    "file": "cyoa-application/src/session_persistence.rs",
     "failure_contains": "stale storage receipt must never clean or rebind canonical state"
   },
   {
     "id": "autosave-unaccepted-generation",
     "decision": "PRODUCT-001",
-    "package": "cyoa-presentation",
-    "target": "persistence",
+    "package": "cyoa-infrastructure",
+    "target": "session_persistence",
     "test": "cancelled_generation_never_autosaves_a_rejected_turn",
-    "file": "cyoa-presentation/src/persistence.rs",
+    "file": "cyoa-application/src/session_persistence.rs",
     "failure_contains": "unaccepted generation must never autosave"
   },
   {
@@ -351,19 +351,46 @@
   {
     "id": "mark-post-rename-failure-clean",
     "decision": "PRODUCT-001",
-    "package": "cyoa-presentation",
-    "target": "persistence",
+    "package": "cyoa-infrastructure",
+    "target": "session_persistence",
     "test": "uncertain_write_and_worker_panic_reconcile_same_attempt_without_a_new_slot",
-    "file": "cyoa-presentation/src/persistence.rs",
+    "file": "cyoa-application/src/session_persistence.rs",
     "failure_contains": "post-replacement failure must never be marked clean"
   },
   {
     "id": "retry-generation-on-save-failure",
     "decision": "PRODUCT-001",
-    "package": "cyoa-presentation",
-    "target": "persistence",
+    "package": "cyoa-infrastructure",
+    "target": "session_persistence",
     "test": "failed_autosave_keeps_accepted_turn_and_storage_retry_never_regenerates",
-    "file": "cyoa-presentation/src/persistence.rs",
+    "file": "cyoa-application/src/session_persistence.rs",
     "failure_contains": "save failure must never retry inference"
+  },
+  {
+    "id": "accept-codex-duplicate-control",
+    "decision": "BACKENDS-001",
+    "package": "cyoa-infrastructure",
+    "target": "codex_backend",
+    "test": "duplicate_control_keys_reject_without_emission_and_preserve_prior_candidate",
+    "file": "cyoa-infrastructure/src/backends/codex_cli/protocol.rs",
+    "failure_contains": "ambiguous Codex control record was accepted"
+  },
+  {
+    "id": "accept-claude-duplicate-auth",
+    "decision": "BACKENDS-001",
+    "package": "cyoa-infrastructure",
+    "target": "claude_backend",
+    "test": "duplicate_auth_keys_fail_closed_before_generation_and_retain_status",
+    "file": "cyoa-infrastructure/src/backends/claude_cli/adapter.rs",
+    "failure_contains": "ambiguous Claude authentication was accepted"
+  },
+  {
+    "id": "count-input-read-ahead",
+    "decision": "STREAM-001",
+    "package": "cyoa-cli",
+    "target": "headless",
+    "test": "input_line_bound_ignores_read_ahead_and_rejects_oversized_lines",
+    "file": "cyoa-presentation/src/terminal.rs",
+    "failure_contains": "input line bound must ignore read-ahead"
   }
 ]

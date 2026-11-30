@@ -2,7 +2,7 @@
 
 Run on 2026-09-25 by Claude Sonnet 5, from a clean `main` after `b68fc3f`.
 This is Phase 1 item 1 (Claude side) of
-[`docs/plans/phase1-headless-backends.md`](../../docs/plans/phase1-headless-backends.md):
+[`docs/plans/phase1-headless-backends.md`](https://github.com/XannMagus/cyoa-rs/blob/b7c15be3dd933f5e2b5f829dca34f31a58c73b37/docs/plans/phase1-headless-backends.md):
 evidence-only, no adapter code written. `claude` 2.1.282, subscription auth
 (`authMethod: claude.ai`, `apiProvider: firstParty`, `subscriptionType: team`),
 no `ANTHROPIC_*` variables set. Full `--help` text is

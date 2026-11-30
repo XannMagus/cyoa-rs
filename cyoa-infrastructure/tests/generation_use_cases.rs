@@ -52,35 +52,31 @@ fn cancelled_commands_make_no_backend_calls_and_preserve_state() {
     let mut use_cases = use_cases([]);
     let mut game = game();
     let before = game.clone();
-    let error = use_cases
-        .take_turn(
-            &mut game,
-            TurnDirection::Continue,
-            &source.token(),
-            &mut |_| panic!("no preview expected"),
-        )
+    let failed = use_cases
+        .take_turn(game, TurnDirection::Continue, &source.token(), &mut |_| {
+            panic!("no preview expected")
+        })
         .unwrap_err();
+    game = failed.state;
+    let error = failed.failure;
     assert_eq!(error.kind(), FailureKind::Cancelled);
     assert_eq!(game, before);
-    assert_eq!(
-        use_cases
-            .generate_outline(game.brief(), &source.token())
-            .unwrap_err()
-            .kind(),
-        FailureKind::Cancelled
-    );
-    assert_eq!(
-        use_cases
-            .generate_world(
-                game.brief(),
-                game.world().outline().clone(),
-                &game.limits(),
-                &source.token()
-            )
-            .unwrap_err()
-            .kind(),
-        FailureKind::Cancelled
-    );
+    let outline = use_cases
+        .generate_outline(game.brief(), &source.token())
+        .unwrap_err();
+    let world = use_cases
+        .generate_world(
+            game.brief(),
+            game.world().outline().clone(),
+            &game.limits(),
+            &source.token(),
+        )
+        .unwrap_err();
+    for failure in [&error, &outline, &world] {
+        assert_eq!(failure.kind(), FailureKind::Cancelled);
+        // No call was dispatched: no response, never an empty-string stand-in.
+        assert!(failure.raw_response().is_none());
+    }
     assert!(
         use_cases
             .into_generator()
@@ -133,16 +129,16 @@ fn failed_turns_preserve_diagnostics_state_and_single_attempt() {
         let mut use_cases = use_cases([response]);
         let mut game = game();
         let before = game.clone();
-        let error = use_cases
-            .take_turn(
-                &mut game,
-                TurnDirection::Continue,
-                &source.token(),
-                &mut |_| {},
-            )
+        let failed = use_cases
+            .take_turn(game, TurnDirection::Continue, &source.token(), &mut |_| {})
             .unwrap_err();
+        game = failed.state;
+        let error = failed.failure;
         assert_eq!(error.kind(), kind);
-        assert_eq!(error.raw_response().as_str(), raw);
+        assert_eq!(
+            error.raw_response().expect("backend response").as_str(),
+            raw
+        );
         assert_eq!(game, before);
         assert_eq!(
             use_cases.into_generator().into_backend().requests().len(),
@@ -160,7 +156,10 @@ fn invalid_outline_and_insufficient_cast_are_returned_with_raw_output() {
         .generate_outline(game.brief(), &source.token())
         .unwrap_err();
     assert_eq!(error.kind(), FailureKind::InvalidResponse);
-    assert_eq!(error.raw_response().as_str(), raw);
+    assert_eq!(
+        error.raw_response().expect("backend response").as_str(),
+        raw
+    );
     let error = use_cases
         .generate_world(
             game.brief(),
@@ -171,7 +170,7 @@ fn invalid_outline_and_insufficient_cast_are_returned_with_raw_output() {
         .unwrap_err();
     assert_eq!(error.kind(), FailureKind::InvalidResponse);
     assert_eq!(
-        error.raw_response().as_str(),
+        error.raw_response().expect("backend response").as_str(),
         "{\"characters\":[],\"npcs\":[]}"
     );
     assert_eq!(
@@ -211,9 +210,9 @@ fn restored_limits_reach_captured_prompt_schema_and_committed_memory() {
             backend,
             GenerationTemplates::bundled().unwrap(),
         ));
-        use_cases
+        restored = use_cases
             .take_turn(
-                &mut restored,
+                restored,
                 TurnDirection::Continue,
                 &source.token(),
                 &mut |_| {},
@@ -280,17 +279,12 @@ fn scripted_lifecycle_uses_edited_outline_and_preserves_namesake_ids_without_ext
         Limits::default(),
     );
     assert_eq!(game.protagonist().description().as_str(), "A mason");
-    use_cases
-        .take_turn(
-            &mut game,
-            TurnDirection::Continue,
-            &source.token(),
-            &mut |_| {},
-        )
+    game = use_cases
+        .take_turn(game, TurnDirection::Continue, &source.token(), &mut |_| {})
         .unwrap();
-    use_cases
+    game = use_cases
         .take_turn(
-            &mut game,
+            game,
             TurnDirection::Player(PlayerInput::new("Go to the gate").unwrap()),
             &source.token(),
             &mut |_| {},
@@ -361,17 +355,19 @@ fn preview_then_transport_failure_leaves_state_untouched() {
     let mut game = game();
     let before = game.clone();
     let mut preview = String::new();
-    let error = use_cases
+    let failed = use_cases
         .take_turn(
-            &mut game,
+            game,
             TurnDirection::Continue,
             &source.token(),
             &mut |text| preview.push_str(text),
         )
         .unwrap_err();
+    game = failed.state;
+    let error = failed.failure;
     assert_eq!(preview, "Visible preview");
     assert_eq!(
-        error.raw_response().as_str(),
+        error.raw_response().expect("backend response").as_str(),
         "{\"narrative\":\"Visible preview"
     );
     assert_eq!(game, before);
@@ -466,14 +462,16 @@ fn success_diagnostics_reach_generation_failure_when_turns_own_post_decode_check
     let source = CancellationSource::default();
     let mut game = game();
     let before = game.clone();
-    let error = use_cases
+    let failed = use_cases
         .take_turn(
-            &mut game,
+            game,
             TurnDirection::Continue,
             &source.token(),
             &mut |_remainder| source.cancel(),
         )
         .unwrap_err();
+    game = failed.state;
+    let error = failed.failure;
     assert_eq!(error.kind(), FailureKind::Cancelled);
     assert_eq!(error.diagnostics().stdout(), diagnostics.stdout());
     assert_eq!(error.diagnostics().stderr(), diagnostics.stderr());
@@ -493,9 +491,9 @@ fn cancelling_after_a_streamed_preview_preserves_state_and_partial_diagnostics()
     let mut game = game();
     let before = game.clone();
     let mut preview = String::new();
-    let error = use_cases
+    let failed = use_cases
         .take_turn(
-            &mut game,
+            game,
             TurnDirection::Continue,
             &source.token(),
             &mut |text| {
@@ -504,11 +502,20 @@ fn cancelling_after_a_streamed_preview_preserves_state_and_partial_diagnostics()
             },
         )
         .unwrap_err();
+    game = failed.state;
+    let error = failed.failure;
     assert_eq!(error.kind(), FailureKind::Cancelled);
     assert!(!preview.is_empty());
     assert!("The lantern flickered.".starts_with(&preview));
-    assert!(raw.starts_with(error.raw_response().as_str()));
-    assert!(error.raw_response().as_str().len() < raw.len());
+    assert!(raw.starts_with(error.raw_response().expect("backend response").as_str()));
+    assert!(
+        error
+            .raw_response()
+            .expect("backend response")
+            .as_str()
+            .len()
+            < raw.len()
+    );
     assert_eq!(game, before);
     assert_eq!(
         use_cases.into_generator().into_backend().requests().len(),
@@ -527,9 +534,9 @@ fn chunked_and_complete_transports_commit_the_same_turn_without_duplicate_previe
     let mut whole = use_cases([Ok(raw.clone())]);
     let mut expected = game();
     let mut preview = String::new();
-    whole
+    expected = whole
         .take_turn(
-            &mut expected,
+            expected,
             TurnDirection::Continue,
             &source.token(),
             &mut |text| preview.push_str(text),
@@ -545,9 +552,9 @@ fn chunked_and_complete_transports_commit_the_same_turn_without_duplicate_previe
         let mut actual = game();
         let mut preview = String::new();
         let mut chunks = 0;
-        cases
+        actual = cases
             .take_turn(
-                &mut actual,
+                actual,
                 TurnDirection::Continue,
                 &source.token(),
                 &mut |text| {
@@ -614,17 +621,19 @@ fn validation_failures_retain_transport_diagnostics_for_every_request_kind() {
                     &source.token(),
                 )
                 .unwrap_err(),
-            _ => cases
-                .take_turn(
-                    &mut state,
-                    TurnDirection::Continue,
-                    &source.token(),
-                    &mut |_| {},
-                )
-                .unwrap_err(),
+            _ => {
+                let failed = cases
+                    .take_turn(state, TurnDirection::Continue, &source.token(), &mut |_| {})
+                    .unwrap_err();
+                state = failed.state;
+                failed.failure
+            }
         };
         assert_eq!(error.kind(), FailureKind::InvalidResponse);
-        assert_eq!(error.raw_response().as_str(), raw);
+        assert_eq!(
+            error.raw_response().expect("backend response").as_str(),
+            raw
+        );
         assert_eq!(error.diagnostics().stdout(), b"events");
         assert_eq!(error.diagnostics().stderr(), b"warning\xff");
         assert_eq!(state, before);
@@ -657,7 +666,11 @@ fn application_cancellation_after_generation_preserves_evidence() {
         inner: G,
         source: std::sync::Arc<CancellationSource>,
     }
-    impl<G: StoryGenerator> StoryGenerator for CancelAfter<G> {
+    impl<G: StoryGenerator> cyoa_core::generation::StoryGenerator for CancelAfter<G> {
+        type Context = cyoa_application::cancellation::CancellationToken;
+        type Failure = cyoa_application::generation::GenerationFailure;
+        type Report<T> = cyoa_application::generation::Generated<T>;
+
         fn outline(
             &mut self,
             brief: &Brief,
@@ -722,17 +735,19 @@ fn application_cancellation_after_generation_preserves_evidence() {
                     &source.token(),
                 )
                 .unwrap_err(),
-            _ => cases
-                .take_turn(
-                    &mut state,
-                    TurnDirection::Continue,
-                    &source.token(),
-                    &mut |_| {},
-                )
-                .unwrap_err(),
+            _ => {
+                let failed = cases
+                    .take_turn(state, TurnDirection::Continue, &source.token(), &mut |_| {})
+                    .unwrap_err();
+                state = failed.state;
+                failed.failure
+            }
         };
         assert_eq!(error.kind(), FailureKind::Cancelled);
-        assert_eq!(error.raw_response().as_str(), raw);
+        assert_eq!(
+            error.raw_response().expect("backend response").as_str(),
+            raw
+        );
         assert_eq!(error.diagnostics().stderr(), b"warning");
         assert_eq!(state, before);
     }
@@ -757,13 +772,8 @@ fn successful_generation_preserves_observed_provenance_and_diagnostics() {
         GenerationTemplates::bundled().unwrap(),
     ));
     let mut state = game();
-    cases
-        .take_turn(
-            &mut state,
-            TurnDirection::Continue,
-            &source.token(),
-            &mut |_| {},
-        )
+    state = cases
+        .take_turn(state, TurnDirection::Continue, &source.token(), &mut |_| {})
         .unwrap();
     assert_eq!(
         state.turns()[0]

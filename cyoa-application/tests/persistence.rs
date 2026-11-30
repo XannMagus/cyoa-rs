@@ -30,10 +30,7 @@ fn stored() -> StoredGame {
         Limits::default(),
     );
     StoredGame {
-        snapshot: SaveSnapshot {
-            game,
-            source: StorySource::Live,
-        },
+        snapshot: SaveSnapshot::new(game, StorySource::Live).unwrap(),
         metadata: SaveMetadata {
             id: id(),
             revision: SaveRevision::new(1).unwrap(),
@@ -77,10 +74,16 @@ impl FakeRepository {
         }
     }
 }
-impl GameRepository for FakeRepository {
+impl cyoa_core::persistence::GameRepository for FakeRepository {
+    type Context = cyoa_application::cancellation::CancellationToken;
+    type Failure = cyoa_application::persistence::StorageFailure;
+    type Attempt = cyoa_application::persistence::PendingWrite;
+    type Stored = cyoa_application::persistence::StoredGame;
+
     fn create(
         &mut self,
         s: SaveSnapshot,
+        _: &dyn AttemptObserver<PendingWrite>,
         _: &CancellationToken,
     ) -> Result<SaveReceipt, StorageFailure> {
         assert_eq!(s, self.loaded.snapshot);
@@ -91,6 +94,7 @@ impl GameRepository for FakeRepository {
         &mut self,
         t: SaveTarget,
         s: SaveSnapshot,
+        _: &dyn AttemptObserver<PendingWrite>,
         _: &CancellationToken,
     ) -> Result<SaveReceipt, StorageFailure> {
         assert_eq!(s, self.loaded.snapshot);
@@ -102,10 +106,12 @@ impl GameRepository for FakeRepository {
     fn reconcile(
         &mut self,
         t: PendingWrite,
+        prepared: &dyn AttemptObserver<PendingWrite>,
         _: &CancellationToken,
     ) -> Result<SaveReceipt, StorageFailure> {
         assert_eq!(t.target(), &id());
-        assert_eq!(t.bytes(), b"prepared");
+        assert_eq!(t.evidence::<FixtureAttempt>().unwrap().bytes, b"prepared");
+        prepared.publish(t.clone());
         self.call(StorageOperation::Reconcile)?;
         Ok(self.receipt())
     }
@@ -121,45 +127,74 @@ impl GameRepository for FakeRepository {
         loaded.copy = c;
         Ok(loaded)
     }
+}
+impl cyoa_application::persistence::SaveQueries for FakeRepository {
     fn list(
         &mut self,
         p: SavePage,
         _: &CancellationToken,
     ) -> Result<SavePageResult, StorageFailure> {
-        assert_eq!(p.limit(), 2);
+        assert_eq!(p.size().get(), 2);
         assert_eq!(p.after(), Some(&id()));
         self.call(StorageOperation::List)?;
         Ok(SavePageResult {
             entries: vec![SaveListing {
                 id: id(),
                 status: SaveListingStatus::Busy,
-                backup_available: true,
             }],
             next: Some(id()),
         })
     }
 }
 fn failure() -> StorageFailure {
-    StorageFailure {
-        operation: StorageOperation::Replace,
-        stage: StorageStage::Sync,
-        kind: StorageFailureKind::Io,
-        message: "directory sync failed".into(),
-        visibility: WriteVisibility::Replaced {
-            stamp: ContentStamp::new([2; 32]),
-        },
-        pending: Some(Box::new(pending())),
-        cleanup_errors: vec!["cleanup failed".into()].into_boxed_slice(),
-    }
+    // `replaced` takes the stamp ([2; 32]) from the pending write itself.
+    StorageFailure::new(
+        StorageOperation::Replace,
+        StorageStage::Sync,
+        StorageFailureKind::Io,
+        "directory sync failed",
+    )
+    .replaced(pending())
+    .with_cleanup_errors(["cleanup failed".to_string()])
 }
 fn pending() -> PendingWrite {
-    PendingWrite::new(
+    fixture_attempt(
         id(),
         Some(ContentStamp::new([1; 32])),
         ContentStamp::new([2; 32]),
         b"prepared".to_vec(),
     )
-    .unwrap()
+}
+#[derive(PartialEq, Eq)]
+struct FixtureAttempt {
+    target: SaveId,
+    previous: Option<ContentStamp>,
+    intended: ContentStamp,
+    bytes: Vec<u8>,
+}
+impl SaveAttempt for FixtureAttempt {
+    fn target(&self) -> &SaveId {
+        &self.target
+    }
+    fn previous_stamp(&self) -> Option<ContentStamp> {
+        self.previous
+    }
+    fn intended_stamp(&self) -> ContentStamp {
+        self.intended
+    }
+}
+fn fixture_attempt(
+    target: SaveId,
+    previous: Option<ContentStamp>,
+    intended: ContentStamp,
+    bytes: Vec<u8>,
+) -> PendingWrite {
+    PendingWrite::new(FixtureAttempt {
+        target,
+        previous,
+        intended,
+        bytes,
+    })
 }
 #[test]
 fn repository_failures_are_preserved_without_retry_or_changing_the_owned_snapshot() {
@@ -177,6 +212,7 @@ fn repository_failures_are_preserved_without_retry_or_changing_the_owned_snapsho
                 },
                 snapshot: before.snapshot.clone(),
             },
+            &PreparedWriteEvidence::default(),
             &token,
         )
         .unwrap_err();
@@ -214,7 +250,7 @@ fn repository_failures_are_preserved_without_retry_or_changing_the_owned_snapsho
             _ => cases
                 .list_saves(
                     ListSaves {
-                        page: SavePage::new(Some(id()), 2).unwrap(),
+                        page: SavePage::new(Some(id()), PageSize::new(2).unwrap()),
                     },
                     &token,
                 )
@@ -241,7 +277,10 @@ fn pre_cancelled_commands_and_queries_never_call_the_repository() {
         SaveGame::Reconcile(pending()),
     ] {
         assert_eq!(
-            cases.save_game(cmd, &token).unwrap_err().kind,
+            cases
+                .save_game(cmd, &PreparedWriteEvidence::default(), &token)
+                .unwrap_err()
+                .kind(),
             StorageFailureKind::Cancelled
         );
     }
@@ -272,7 +311,7 @@ fn pre_cancelled_commands_and_queries_never_call_the_repository() {
         cases
             .list_saves(
                 ListSaves {
-                    page: SavePage::new(Some(id()), 2).unwrap()
+                    page: SavePage::new(Some(id()), PageSize::new(2).unwrap())
                 },
                 &token
             )
@@ -305,7 +344,7 @@ fn late_read_cancellation_rejects_results_but_never_hides_a_durable_write_receip
                         &token
                     )
                     .unwrap_err()
-                    .kind,
+                    .kind(),
                 StorageFailureKind::Cancelled
             ),
             StorageOperation::Inspect => assert_eq!(
@@ -318,24 +357,28 @@ fn late_read_cancellation_rejects_results_but_never_hides_a_durable_write_receip
                         &token
                     )
                     .unwrap_err()
-                    .kind,
+                    .kind(),
                 StorageFailureKind::Cancelled
             ),
             StorageOperation::List => assert_eq!(
                 cases
                     .list_saves(
                         ListSaves {
-                            page: SavePage::new(Some(id()), 2).unwrap()
+                            page: SavePage::new(Some(id()), PageSize::new(2).unwrap())
                         },
                         &token
                     )
                     .unwrap_err()
-                    .kind,
+                    .kind(),
                 StorageFailureKind::Cancelled
             ),
             _ => assert_eq!(
                 cases
-                    .save_game(SaveGame::Create(stored().snapshot), &token)
+                    .save_game(
+                        SaveGame::Create(stored().snapshot),
+                        &PreparedWriteEvidence::default(),
+                        &token
+                    )
                     .unwrap()
                     .stamp,
                 stored().stamp
@@ -362,9 +405,9 @@ fn checked_persistence_values_reject_invalid_names_counters_pages_and_bounds() {
     assert!(StorageRequestId::new(u64::MAX).unwrap().next().is_err());
     assert_eq!(SaveRevision::new(1).unwrap().next().unwrap().get(), 2);
     assert_eq!(StorageRequestId::new(1).unwrap().next().unwrap().get(), 2);
-    assert!(SavePage::new(None, 0).is_err());
-    assert!(SavePage::new(None, 101).is_err());
-    assert!(SavePage::new(None, 100).is_ok());
+    assert!(PageSize::new(0).is_err());
+    assert!(PageSize::new(101).is_err());
+    assert!(PageSize::new(100).is_ok());
     assert!(SavedAt::new(0, 1_000_000_000).is_err());
     assert!(SavedAt::new(-62_135_596_801, 0).is_err());
     assert!(SavedAt::new(253_402_300_800, 0).is_err());
@@ -372,7 +415,9 @@ fn checked_persistence_values_reject_invalid_names_counters_pages_and_bounds() {
         SavedAt::new(0, 123_456_789).unwrap().nanoseconds(),
         123_000_000
     );
-    assert!(PendingWrite::new(id(), None, ContentStamp::new([0; 32]), vec![]).is_err());
+    // Encoded-document validation moved with preparation into infrastructure;
+    // prepared_attempt::prepared_document_bounds_and_exact_evidence_are_preserved
+    // retains the empty/oversized rejection assertions at the owning adapter.
     assert_eq!(pending().previous_stamp(), Some(ContentStamp::new([1; 32])));
     assert_eq!(pending().intended_stamp(), ContentStamp::new([2; 32]));
 }
@@ -408,9 +453,9 @@ fn explicit_restore_policy_and_read_only_queries_do_not_write_or_rebind_the_disk
         )
         .unwrap();
     assert!(narrowed.changed_by_restore);
-    assert_eq!(narrowed.stored.snapshot.game.limits(), limits);
+    assert_eq!(narrowed.stored.snapshot.game().limits(), limits);
     assert_eq!(
-        narrowed.stored.snapshot.game.original_limits(),
+        narrowed.stored.snapshot.game().original_limits(),
         Limits::default()
     );
     assert_eq!(narrowed.stored.stamp, stored().stamp);
@@ -428,7 +473,7 @@ fn explicit_restore_policy_and_read_only_queries_do_not_write_or_rebind_the_disk
     let listed = cases
         .list_saves(
             ListSaves {
-                page: SavePage::new(Some(id()), 2).unwrap(),
+                page: SavePage::new(Some(id()), PageSize::new(2).unwrap()),
             },
             &token,
         )
@@ -460,7 +505,9 @@ fn explicit_storage_commands_make_exactly_one_call_each_and_return_observed_rece
         },
         SaveGame::Reconcile(pending()),
     ] {
-        let receipt = cases.save_game(cmd, &token).unwrap();
+        let receipt = cases
+            .save_game(cmd, &PreparedWriteEvidence::default(), &token)
+            .unwrap();
         assert_eq!(receipt.metadata, stored().metadata);
         assert_eq!(receipt.stamp, stored().stamp);
     }
@@ -471,5 +518,88 @@ fn explicit_storage_commands_make_exactly_one_call_each_and_return_observed_rece
             StorageOperation::Replace,
             StorageOperation::Reconcile
         ]
+    );
+}
+#[test]
+fn writes_forward_the_callers_own_preparation_sink_to_the_repository() {
+    let mut cases = PersistenceUseCases::new(FakeRepository::new());
+    let token = CancellationSource::default().token();
+    let caller = PreparedWriteEvidence::default();
+    cases
+        .save_game(SaveGame::Reconcile(pending()), &caller.clone(), &token)
+        .unwrap();
+    // The repository published through a clone; the caller's handle observes it.
+    assert_eq!(caller.pending(), Some(pending()));
+}
+#[test]
+fn demo_sources_admit_at_most_their_scenarios_passages_and_live_admits_any() {
+    let demo = StorySource::Demo {
+        scenario: DemoScenarioId::HarbourV1,
+    };
+    let passages = DemoScenarioId::HarbourV1.passages().get();
+    assert_eq!(passages, 5);
+    assert!((0..=passages).all(|turns| demo.admits(turns)));
+    assert!(!demo.admits(passages + 1));
+    assert!(StorySource::Live.admits(usize::MAX));
+    let game = stored().snapshot.into_game();
+    let snapshot = SaveSnapshot::new(game.clone(), demo).unwrap();
+    assert_eq!((snapshot.game(), snapshot.source()), (&game, demo));
+}
+#[test]
+fn storage_failures_derive_replacement_stamps_from_their_own_write() {
+    let base = || {
+        StorageFailure::new(
+            StorageOperation::Replace,
+            StorageStage::Replace,
+            StorageFailureKind::Io,
+            "rename failed",
+        )
+    };
+    assert_eq!(base().visibility(), WriteVisibility::Unchanged);
+    assert!(base().pending().is_none());
+    let replaced = base().replaced(pending());
+    assert_eq!(
+        replaced.visibility(),
+        WriteVisibility::Replaced {
+            stamp: pending().intended_stamp()
+        }
+    );
+    assert_eq!(replaced.pending(), Some(&pending()));
+    // Re-attaching the same write keeps the claim; a different one cannot inherit it.
+    assert_eq!(replaced.clone().prepared(pending()), replaced);
+    let other = fixture_attempt(
+        id(),
+        Some(ContentStamp::new([1; 32])),
+        ContentStamp::new([9; 32]),
+        b"other".to_vec(),
+    );
+    let mixed = replaced.prepared(other.clone());
+    assert_eq!(mixed.visibility(), WriteVisibility::Unknown);
+    assert_eq!(mixed.pending(), Some(&other));
+    let prepared = base().prepared(pending());
+    assert_eq!(prepared.visibility(), WriteVisibility::Unchanged);
+    let receipt = stored();
+    let observed = base().observed_replacement(&SaveReceipt {
+        metadata: receipt.metadata,
+        stamp: receipt.stamp,
+    });
+    assert_eq!(
+        observed.visibility(),
+        WriteVisibility::Replaced {
+            stamp: receipt.stamp
+        }
+    );
+    assert!(observed.pending().is_none());
+    let cleaned = base()
+        .with_cleanup_errors(["first".to_string()])
+        .with_cleanup_errors(["second".to_string()]);
+    assert_eq!(cleaned.cleanup_errors(), ["first", "second"]);
+    assert_eq!(
+        cleaned
+            .with_kind(StorageFailureKind::Conflict)
+            .with_stage(StorageStage::Prepare)
+            .with_operation(StorageOperation::Create)
+            .into_pending(),
+        None
     );
 }

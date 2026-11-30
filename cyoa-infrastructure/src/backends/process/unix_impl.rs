@@ -589,10 +589,12 @@ mod fault_tests {
     fn self_pipe_wakes_a_long_poll_without_removing_token_checks() {
         let mut request = spec();
         request.program = "/bin/sleep".into();
-        request.args = vec!["30".into()];
+        request.args = vec!["120".into()];
         request.stdin.clear();
         request.bounds = super::super::ProcessBounds::new(
-            Duration::from_secs(5),
+            // Longer than the 30 s tick, so neither can rescue a missed self-pipe wake
+            // inside the 10 s bound below.
+            Duration::from_secs(60),
             super::super::MaxStdoutBytes::new(100).unwrap(),
             super::super::MaxStderrBytes::new(100).unwrap(),
         )
@@ -602,26 +604,28 @@ mod fault_tests {
         let (ready, waiter) = std::sync::mpsc::sync_channel(1);
         let canceller = std::thread::spawn(move || {
             waiter
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("supervisor reached poll");
+            let cancelled_at = Instant::now();
             source.cancel();
+            cancelled_at
         });
-        let start = Instant::now();
         let result = run_with(
             &request,
             &token,
             &mut |_| Ok(()),
             Operations {
-                poll_tick: Some(Duration::from_secs(2)),
+                poll_tick: Some(Duration::from_secs(30)),
                 poll_started: Some(ready),
                 ..Operations::default()
             },
         );
-        canceller.join().unwrap();
+        let returned_at = Instant::now();
+        let cancelled_at = canceller.join().unwrap();
         assert!(matches!(result, Err(SupervisorError::Cancelled { .. })));
         assert!(
-            start.elapsed() < Duration::from_secs(1),
-            "waited for the two-second poll tick instead of the self-pipe"
+            returned_at.duration_since(cancelled_at) < Duration::from_secs(10),
+            "waited for the 30-second poll tick instead of the self-pipe"
         );
     }
     fn spec() -> ProcessSpec {

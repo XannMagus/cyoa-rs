@@ -68,6 +68,18 @@ mod linux {
             signal_hook::low_level::unregister(self.registration);
         }
     }
+    /// Runs one blocking pre-UI job (auth check, save listing, startup load) on
+    /// a scoped thread. SIGINT cancels it, and the job is always joined, so its
+    /// children are cleaned up before this returns. `operation` names the job in
+    /// errors.
+    pub fn run_interruptible<T: Send, E: std::error::Error + Send + 'static>(
+        executor: &impl cyoa_application::execution::BlockingExecution,
+        operation: &str,
+        job: impl FnOnce(&cyoa_application::cancellation::CancellationToken) -> Result<T, E> + Send,
+    ) -> Result<T, Box<dyn std::error::Error>> {
+        let interrupt = InterruptFlag::new()?;
+        executor.run(operation, job, || interrupt.take())
+    }
     pub struct TerminalInput {
         stdin: Flags<io::Stdin>,
         bytes: Vec<u8>,
@@ -86,6 +98,7 @@ mod linux {
             })
         }
         fn line(&mut self, end: usize, newline: bool) -> io::Result<InputEvent> {
+            check_line_length(end + usize::from(newline))?;
             let bytes: Vec<_> = self.bytes.drain(..end + usize::from(newline)).collect();
             let mut text = String::from_utf8(bytes[..end].to_vec())
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -131,15 +144,10 @@ mod linux {
                 }
                 Err(e) => return Err(e.into()),
             }
-            if self.bytes.len() > 65_536 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "input line exceeds 64 KiB",
-                ));
-            }
             if let Some(end) = self.bytes.iter().position(|b| *b == b'\n') {
                 return self.line(end, true);
             }
+            check_line_length(self.bytes.len())?;
             if self.eof && self.bytes.is_empty() {
                 Ok(InputEvent::Eof)
             } else {
@@ -147,9 +155,21 @@ mod linux {
             }
         }
     }
+    // Bound the line's bytes, including CR/LF delimiters when present. Read-ahead
+    // belongs to subsequent lines and must not count toward this line's limit.
+    fn check_line_length(length: usize) -> io::Result<()> {
+        if length > 65_536 {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "input line exceeds 64 KiB",
+            ))
+        } else {
+            Ok(())
+        }
+    }
 }
 #[cfg(target_os = "linux")]
-pub use linux::{Flags, InterruptFlag, TerminalInput};
+pub use linux::{Flags, InterruptFlag, TerminalInput, run_interruptible};
 
 /// Keep unsupported hosts explicit rather than installing a blocking reader.
 #[cfg(not(target_os = "linux"))]

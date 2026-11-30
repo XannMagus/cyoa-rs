@@ -21,7 +21,7 @@ fn harbour_restart_rewind_and_exhaustion_preserve_fixed_passages_without_vendor_
     let mut repo = LocalRepository::new(app._data.path().into()).unwrap();
     let id = repo
         .list(
-            SavePage::new(None, 100).unwrap(),
+            SavePage::new(None, PageSize::new(100).unwrap()),
             &CancellationSource::default().token(),
         )
         .unwrap()
@@ -67,9 +67,9 @@ fn harbour_restart_rewind_and_exhaustion_preserve_fixed_passages_without_vendor_
             &CancellationSource::default().token(),
         )
         .unwrap();
-    assert_eq!(stored.snapshot.game.turns().len(), 5);
+    assert_eq!(stored.snapshot.game().turns().len(), 5);
     assert_eq!(
-        stored.snapshot.source,
+        stored.snapshot.source(),
         StorySource::Demo {
             scenario: DemoScenarioId::HarbourV1
         }
@@ -92,7 +92,11 @@ fn unknown_scenario_future_version_source_mismatch_and_excess_demo_turns_fail_be
     .unwrap()
     .snapshot;
     let receipt = repo
-        .create(original_snapshot, &CancellationSource::default().token())
+        .create(
+            original_snapshot,
+            &PreparedWriteEvidence::default(),
+            &CancellationSource::default().token(),
+        )
         .unwrap();
     let path = root
         .path()

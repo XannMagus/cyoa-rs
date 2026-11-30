@@ -66,7 +66,7 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let token = CancellationSource::default().token();
             let mut repo = LocalRepository::new(root.path().into()).unwrap();
-            let receipt = repo.create(snapshot(), &token).unwrap();
+            let receipt = repo.create(snapshot(), &PreparedWriteEvidence::default(), &token).unwrap();
             let primary = root
                 .path()
                 .join("saves")
@@ -90,12 +90,12 @@ mod tests {
             let error = repo
                 .execute_pending(pending.clone(), &token, StorageOperation::Replace)
                 .unwrap_err();
-            assert_eq!(error.pending.as_deref(), Some(&pending), "{point:?}");
+            assert_eq!(error.pending(), Some(&pending), "{point:?}");
             let after = std::fs::read(&primary).unwrap();
             if matches!(point, Point::FinalSync | Point::Cleanup) {
                 assert_eq!(after, pending.bytes(), "{point:?}");
                 assert_eq!(
-                    error.visibility,
+                    error.visibility(),
                     WriteVisibility::Replaced {
                         stamp: pending.intended_stamp()
                     }
@@ -103,13 +103,13 @@ mod tests {
                 assert_eq!(std::fs::read(&backup).unwrap(), old);
             } else {
                 assert_eq!(after, old, "{point:?}");
-                assert_eq!(error.visibility, WriteVisibility::Unchanged);
+                assert_eq!(error.visibility(), WriteVisibility::Unchanged);
             }
             if backup.exists() {
                 assert_eq!(std::fs::read(&backup).unwrap(), old);
             }
             repo.ops = ops(None).0;
-            let reconciled = repo.reconcile(pending.clone(), &token).unwrap();
+            let reconciled = repo.reconcile(pending.clone(), &PreparedWriteEvidence::default(), &token).unwrap();
             assert_eq!(reconciled.stamp, pending.intended_stamp());
             assert_eq!(std::fs::read(&backup).unwrap(), old);
             assert_eq!(std::fs::read(&primary).unwrap(), pending.bytes());
@@ -134,9 +134,9 @@ mod tests {
         let error = repo
             .execute_pending(pending.clone(), &token, StorageOperation::Create)
             .unwrap_err();
-        assert!(matches!(error.visibility, WriteVisibility::Replaced { .. }));
+        assert!(matches!(error.visibility(), WriteVisibility::Replaced { .. }));
         repo.ops = ops(None).0;
-        let receipt = repo.reconcile(pending.clone(), &token).unwrap();
+        let receipt = repo.reconcile(pending.clone(), &PreparedWriteEvidence::default(), &token).unwrap();
         assert_eq!(&receipt.metadata.id, pending.target());
         assert_eq!(receipt.metadata.revision.get(), 1);
         assert!(
@@ -147,7 +147,7 @@ mod tests {
                 .exists()
         );
         assert_eq!(
-            repo.list(SavePage::new(None, 100).unwrap(), &token)
+            repo.list(SavePage::new(None, PageSize::new(100).unwrap()), &token)
                 .unwrap()
                 .entries
                 .len(),
@@ -161,7 +161,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            repo.reconcile(pending, &token).unwrap_err().kind,
+            repo.reconcile(pending, &PreparedWriteEvidence::default(), &token).unwrap_err().kind(),
             StorageFailureKind::Conflict
         );
     }
@@ -172,9 +172,9 @@ mod tests {
         let mut repo = LocalRepository::new(root.path().into()).unwrap();
         let (o, seen) = ops(None);
         repo.ops = o;
-        let first = repo.create(snapshot(), &token).unwrap();
+        let first = repo.create(snapshot(), &PreparedWriteEvidence::default(), &token).unwrap();
         assert_eq!(
-            repo.create(snapshot(), &token).unwrap_err().kind,
+            repo.create(snapshot(), &PreparedWriteEvidence::default(), &token).unwrap_err().kind(),
             StorageFailureKind::Conflict
         );
         seen.lock().unwrap().clear();
@@ -185,6 +185,7 @@ mod tests {
                     expected_stamp: first.stamp,
                 },
                 snapshot(),
+                &PreparedWriteEvidence::default(),
                 &token,
             )
             .unwrap();
@@ -204,7 +205,7 @@ mod tests {
             random: None,
         });
         assert_eq!(
-            repo.create(snapshot(), &token).unwrap_err().stage,
+            repo.create(snapshot(), &PreparedWriteEvidence::default(), &token).unwrap_err().stage(),
             StorageStage::Prepare
         );
         let path = root
@@ -223,10 +224,11 @@ mod tests {
                     expected_stamp: codec::stamp(&bytes)
                 },
                 snapshot(),
+                &PreparedWriteEvidence::default(),
                 &token
             )
             .unwrap_err()
-            .kind,
+            .kind(),
             StorageFailureKind::Conflict
         );
     }
@@ -235,7 +237,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let token = CancellationSource::default().token();
         let mut repo = LocalRepository::new(root.path().into()).unwrap();
-        let receipt = repo.create(snapshot(), &token).unwrap();
+        let receipt = repo.create(snapshot(), &PreparedWriteEvidence::default(), &token).unwrap();
         for point in [Point::Read, Point::Encode] {
             repo.ops = ops(Some(point)).0;
             let error = repo
@@ -245,12 +247,13 @@ mod tests {
                         expected_stamp: receipt.stamp,
                     },
                     snapshot(),
+                    &PreparedWriteEvidence::default(),
                     &token,
                 )
                 .unwrap_err();
-            assert_eq!(error.visibility, WriteVisibility::Unchanged);
-            assert!(error.pending.is_none());
-            assert!(error.message.contains(&format!("{point:?}")));
+            assert_eq!(error.visibility(), WriteVisibility::Unchanged);
+            assert!(error.pending().is_none());
+            assert!(error.message().contains(&format!("{point:?}")));
         }
         let error = failure(
             StorageOperation::Replace,
@@ -264,8 +267,8 @@ mod tests {
             StorageOperation::Replace,
         )
         .unwrap_err();
-        assert_eq!(&*result.message, "original");
-        assert_eq!(&*result.cleanup_errors, ["cleanup"]);
+        assert_eq!(result.message(), "original");
+        assert_eq!(result.cleanup_errors(), ["cleanup"]);
     }
 
     struct BarrierOps {
@@ -301,7 +304,7 @@ mod tests {
                 serde_json::from_value(value["previous"].clone()).unwrap(),
             ))
         };
-        let pending = PendingWrite::new(id, previous, codec::stamp(&bytes), bytes).unwrap();
+        let pending = prepare_write(id, previous, codec::stamp(&bytes), bytes).unwrap();
         let point = match value["point"].as_str().unwrap() {
             "NewSync" => Point::NewSync,
             "BackupDirSync" => Point::BackupDirSync,
@@ -347,7 +350,7 @@ mod tests {
                         None,
                     )
                 } else {
-                    let first = repo.create(snapshot(), &token).unwrap();
+                    let first = repo.create(snapshot(), &PreparedWriteEvidence::default(), &token).unwrap();
                     let second = repo
                         .replace(
                             SaveTarget {
@@ -355,6 +358,7 @@ mod tests {
                                 expected_stamp: first.stamp,
                             },
                             snapshot(),
+                            &PreparedWriteEvidence::default(),
                             &token,
                         )
                         .unwrap();
@@ -411,7 +415,7 @@ mod tests {
                 assert_eq!(
                     repo.load(pending.target(), SaveCopy::Primary, &token)
                         .unwrap_err()
-                        .kind,
+                        .kind(),
                     StorageFailureKind::Busy
                 );
                 let pid = rustix::process::Pid::from_raw(child.id() as i32).unwrap();
@@ -445,13 +449,13 @@ mod tests {
                     assert!(!backup.exists());
                 }
                 let mut fresh = LocalRepository::new(root.path().join("data")).unwrap();
-                let receipt = fresh.reconcile(pending.clone(), &token).unwrap();
+                let receipt = fresh.reconcile(pending.clone(), &PreparedWriteEvidence::default(), &token).unwrap();
                 assert_eq!(receipt.stamp, pending.intended_stamp());
-                let again = fresh.reconcile(pending.clone(), &token).unwrap();
+                let again = fresh.reconcile(pending.clone(), &PreparedWriteEvidence::default(), &token).unwrap();
                 assert_eq!(receipt, again);
                 assert_eq!(
                     fresh
-                        .list(SavePage::new(None, 100).unwrap(), &token)
+                        .list(SavePage::new(None, PageSize::new(100).unwrap()), &token)
                         .unwrap()
                         .entries
                         .len(),
@@ -497,5 +501,125 @@ mod tests {
             assert!(child.status().unwrap().success());
         }
         assert!(!root.path().join("cyoa").exists());
+    }
+    fn temp_in(dir: &Path, bytes: &[u8]) -> Option<tempfile::NamedTempFile> {
+        let mut file = tempfile::Builder::new()
+            .prefix(".cyoa-")
+            .tempfile_in(dir)
+            .unwrap();
+        file.write_all(bytes).unwrap();
+        Some(file)
+    }
+    fn links(path: &Path) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).unwrap().nlink()
+    }
+    #[test]
+    fn unsupported_noreplace_publishes_by_rename_with_exactly_one_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("slot.json");
+        let mut temp = temp_in(dir.path(), b"new");
+        let temp_name = temp.as_ref().unwrap().path().to_owned();
+        persist_with(&mut temp, &target, true, |_, _| {
+            Err(io::Error::from_raw_os_error(rustix::io::Errno::INVAL.raw_os_error()))
+        })
+        .unwrap();
+        assert!(temp.is_none());
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert_eq!(links(&target), 1, "a hard-link fallback would leave two");
+        assert!(!temp_name.exists());
+    }
+    #[test]
+    fn occupied_noreplace_target_is_never_replaced_and_the_temp_is_retained() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("slot.json");
+        std::fs::write(&target, b"existing").unwrap();
+        let mut temp = temp_in(dir.path(), b"new");
+        let error = persist_with(&mut temp, &target, true, rename_noreplace).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(temp.as_ref().unwrap().path().exists(), "temp kept for cleanup");
+        assert_eq!(std::fs::read(&target).unwrap(), b"existing");
+        assert_eq!(links(&target), 1);
+    }
+    #[test]
+    fn noreplace_publish_moves_the_temp_without_leaving_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("slot.json");
+        let mut temp = temp_in(dir.path(), b"new");
+        let temp_name = temp.as_ref().unwrap().path().to_owned();
+        persist_with(&mut temp, &target, true, rename_noreplace).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert_eq!(links(&target), 1);
+        assert!(!temp_name.exists());
+    }
+    #[test]
+    fn writes_sweep_only_their_own_slots_orphaned_temps_under_the_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let token = CancellationSource::default().token();
+        let mut repo = LocalRepository::new(root.path().into()).unwrap();
+        let receipt = repo.create(snapshot(), &PreparedWriteEvidence::default(), &token).unwrap();
+        let other = repo.create(snapshot(), &PreparedWriteEvidence::default(), &token).unwrap();
+        let saves = root.path().join("saves");
+        let own = saves.join(format!("{}abc123", temp_prefix(&receipt.metadata.id)));
+        let foreign = saves.join(format!("{}def456", temp_prefix(&other.metadata.id)));
+        let unrelated = saves.join(".cyoa-unrelated");
+        for path in [&own, &foreign, &unrelated] {
+            std::fs::write(path, b"left behind by a killed helper").unwrap();
+        }
+        repo.replace(
+            SaveTarget {
+                id: receipt.metadata.id.clone(),
+                expected_stamp: receipt.stamp,
+            },
+            snapshot(),
+            &PreparedWriteEvidence::default(),
+            &token,
+        )
+        .unwrap();
+        assert!(!own.exists(), "this slot's orphan is swept");
+        assert!(foreign.exists(), "another slot's temp may be a live write");
+        assert!(unrelated.exists(), "unrecognized names are never removed");
+    }
+    #[test]
+    fn writes_publish_the_prepared_attempt_before_their_first_disk_mutation() {
+        // The first mutating step fails, so nothing reached disk; the caller's
+        // sink must already hold the exact attempt the port contract promises.
+        for operation in [StorageOperation::Create, StorageOperation::Replace] {
+            let root = tempfile::tempdir().unwrap();
+            let token = CancellationSource::default().token();
+            let mut repo = LocalRepository::new(root.path().into()).unwrap();
+            let existing = repo
+                .create(snapshot(), &PreparedWriteEvidence::default(), &token)
+                .unwrap();
+            repo.ops = ops(Some(Point::NewWrite)).0;
+            let sink = PreparedWriteEvidence::default();
+            let error = match operation {
+                StorageOperation::Create => repo.create(snapshot(), &sink, &token),
+                _ => repo.replace(
+                    SaveTarget {
+                        id: existing.metadata.id.clone(),
+                        expected_stamp: existing.stamp,
+                    },
+                    snapshot(),
+                    &sink,
+                    &token,
+                ),
+            }
+            .unwrap_err();
+            assert_eq!(error.visibility(), WriteVisibility::Unchanged, "{operation:?}");
+            let published = sink.pending().expect("published before mutating");
+            assert_eq!(error.pending(), Some(&published), "{operation:?}");
+        }
+    }
+    #[test]
+    fn writes_rejected_at_admission_publish_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let mut repo = LocalRepository::new(root.path().into()).unwrap();
+        let source = CancellationSource::default();
+        source.cancel();
+        let sink = PreparedWriteEvidence::default();
+        let error = repo.create(snapshot(), &sink, &source.token()).unwrap_err();
+        assert_eq!(error.kind(), StorageFailureKind::Cancelled);
+        assert!(sink.pending().is_none());
     }
 }

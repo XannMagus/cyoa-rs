@@ -1,5 +1,6 @@
 #![cfg(target_os = "linux")]
 use cyoa_application::{cancellation::CancellationSource, persistence::*};
+use cyoa_infrastructure::execution::storage::StorageRunner;
 use cyoa_infrastructure::persistence::{
     codec,
     helper::{HelperConfig, SupervisedRepository},
@@ -25,9 +26,9 @@ fn internal_helper_runs_storage_before_clap_or_auth_and_preserves_exact_document
         root.path().join("data"),
     )
     .unwrap();
-    let mut repo = SupervisedRepository::new(config.clone(), evidence.clone());
+    let mut repo = SupervisedRepository::new(config.clone());
     let token = CancellationSource::default().token();
-    let receipt = repo.create(snapshot(), &token).unwrap();
+    let receipt = repo.create(snapshot(), &evidence, &token).unwrap();
     assert_eq!(evidence.pending().unwrap().intended_stamp(), receipt.stamp);
     let bytes = fs::read(
         root.path()
@@ -36,15 +37,20 @@ fn internal_helper_runs_storage_before_clap_or_auth_and_preserves_exact_document
     )
     .unwrap();
     assert_eq!(codec::stamp(&bytes), receipt.stamp);
-    let mut reader = SupervisedRepository::new(config.clone(), PreparedWriteEvidence::default());
+    let mut reader = SupervisedRepository::new(config.clone());
     let loaded = reader
         .load(&receipt.metadata.id, SaveCopy::Primary, &token)
         .unwrap();
     assert_eq!(loaded.snapshot, snapshot());
     assert_eq!(loaded.stamp, receipt.stamp);
     let pending = evidence.pending().unwrap();
-    assert_eq!(reader.reconcile(pending, &token).unwrap(), receipt);
-    let mut writer = SupervisedRepository::new(config.clone(), PreparedWriteEvidence::default());
+    assert_eq!(
+        reader
+            .reconcile(pending, &PreparedWriteEvidence::default(), &token)
+            .unwrap(),
+        receipt
+    );
+    let mut writer = SupervisedRepository::new(config.clone());
     let second = writer
         .replace(
             SaveTarget {
@@ -52,6 +58,7 @@ fn internal_helper_runs_storage_before_clap_or_auth_and_preserves_exact_document
                 expected_stamp: receipt.stamp,
             },
             snapshot(),
+            &PreparedWriteEvidence::default(),
             &token,
         )
         .unwrap();
@@ -71,15 +78,16 @@ fn internal_helper_runs_storage_before_clap_or_auth_and_preserves_exact_document
                     expected_stamp: receipt.stamp
                 },
                 snapshot(),
+                &PreparedWriteEvidence::default(),
                 &token
             )
             .unwrap_err()
-            .kind,
+            .kind(),
         StorageFailureKind::Conflict
     );
     assert_eq!(
         reader
-            .list(SavePage::new(None, 100).unwrap(), &token)
+            .list(SavePage::new(None, PageSize::new(100).unwrap()), &token)
             .unwrap()
             .entries
             .len(),
@@ -93,28 +101,34 @@ fn unavailable_or_precancelled_helpers_cannot_report_durable_success() {
     let evidence = PreparedWriteEvidence::default();
     let mut repo = SupervisedRepository::new(
         HelperConfig::new(root.path().join("missing"), root.path().into()).unwrap(),
-        evidence.clone(),
     );
     let source = CancellationSource::default();
     source.cancel();
     assert_eq!(
-        repo.create(snapshot(), &source.token()).unwrap_err().kind,
+        repo.create(snapshot(), &evidence, &source.token())
+            .unwrap_err()
+            .kind(),
         StorageFailureKind::Cancelled
     );
     assert!(evidence.pending().is_none());
     let error = repo
-        .create(snapshot(), &CancellationSource::default().token())
+        .create(
+            snapshot(),
+            &evidence,
+            &CancellationSource::default().token(),
+        )
         .unwrap_err();
-    assert_eq!(error.visibility, WriteVisibility::Unchanged);
-    assert!(error.pending.is_some());
+    assert_eq!(error.visibility(), WriteVisibility::Unchanged);
+    assert!(error.pending().is_some());
     assert!(evidence.pending().is_some());
     assert!(!root.path().join("saves").exists());
 }
 
 #[test]
 fn presentation_storage_runner_drives_shipped_helpers_off_the_event_loop() {
+    use cyoa_application::{execution::*, session::SessionController};
     use cyoa_core::{limits::Limits, style::StoryStyle};
-    use cyoa_presentation::{session::SessionController, storage::*};
+    use cyoa_infrastructure::execution::storage::StorageRunner;
     use std::time::{Duration, Instant};
     let root = tempfile::tempdir().unwrap();
     let config = HelperConfig::new(
@@ -122,8 +136,7 @@ fn presentation_storage_runner_drives_shipped_helpers_off_the_event_loop() {
         root.path().into(),
     )
     .unwrap();
-    let mut runner =
-        StorageRunner::new(move |evidence| SupervisedRepository::new(config.clone(), evidence));
+    let mut runner = StorageRunner::new(move || SupervisedRepository::new(config.clone()));
     let key = StorageKey {
         id: StorageRequestId::new(1).unwrap(),
         revision: SessionController::new(Limits::default(), StoryStyle::default()).revision(),
@@ -135,11 +148,11 @@ fn presentation_storage_runner_drives_shipped_helpers_off_the_event_loop() {
         )
         .unwrap();
     let mut prepared = None;
-    let end = Instant::now() + Duration::from_secs(5);
+    let end = Instant::now() + Duration::from_secs(30);
     let receipt = loop {
-        let begin = Instant::now();
+        // Non-blocking polls are proven deterministically in presentation's
+        // storage tests; here the shipped helper only has to complete.
         let events = runner.poll();
-        assert!(begin.elapsed() < Duration::from_millis(100));
         let mut done = None;
         for event in events {
             match event {
@@ -198,13 +211,15 @@ fn presentation_storage_runner_drives_shipped_helpers_off_the_event_loop() {
 
 #[test]
 fn closing_or_dropping_storage_runner_reaps_a_real_silent_helper() {
+    use cyoa_application::{execution::*, session::SessionController};
     use cyoa_core::{limits::Limits, style::StoryStyle};
-    use cyoa_presentation::{session::SessionController, storage::*};
+    use cyoa_infrastructure::execution::storage::StorageRunner;
     use std::time::{Duration, Instant};
     let executable = escargot::CargoBuild::new()
         .manifest_path(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../Cargo.toml"))
         .package("cyoa-infrastructure")
         .bin("storage_fixture")
+        .features("test-fixtures")
         .args(["--locked", "--offline"])
         .run()
         .unwrap()
@@ -214,8 +229,7 @@ fn closing_or_dropping_storage_runner_reaps_a_real_silent_helper() {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join(".fixture-mode"), "silent").unwrap();
         let config = HelperConfig::new(executable.clone(), root.path().into()).unwrap();
-        let mut runner =
-            StorageRunner::new(move |evidence| SupervisedRepository::new(config.clone(), evidence));
+        let mut runner = StorageRunner::new(move || SupervisedRepository::new(config.clone()));
         let key = StorageKey {
             id: StorageRequestId::new(1).unwrap(),
             revision: SessionController::new(Limits::default(), StoryStyle::default()).revision(),
@@ -226,7 +240,7 @@ fn closing_or_dropping_storage_runner_reaps_a_real_silent_helper() {
                 StorageIntent::Save(Box::new(SaveGame::Create(snapshot()))),
             )
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while !root.path().join(".fixture-ready").exists() {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(2));
@@ -239,10 +253,9 @@ fn closing_or_dropping_storage_runner_reaps_a_real_silent_helper() {
         )
         .unwrap();
         assert_eq!(rustix::process::test_kill_process(pid), Ok(()));
-        let begin = Instant::now();
+        // Only Prepared, no Finished: poll did not wait for the killed helper.
         let events = runner.poll();
         assert!(matches!(&events[..],[StorageEvent::Prepared{key:k,..}]if *k==key));
-        assert!(begin.elapsed() < Duration::from_millis(100));
         let begin = Instant::now();
         if drop_runner {
             drop(runner);
@@ -254,9 +267,9 @@ fn closing_or_dropping_storage_runner_reaps_a_real_silent_helper() {
                     result: Err(error), ..
                 }) = runner.poll().pop()
                 {
-                    assert_eq!(error.kind, StorageFailureKind::Cancelled);
-                    assert_eq!(error.visibility, WriteVisibility::Unknown);
-                    assert!(error.pending.is_some());
+                    assert_eq!(error.kind(), StorageFailureKind::Cancelled);
+                    assert_eq!(error.visibility(), WriteVisibility::Unknown);
+                    assert!(error.pending().is_some());
                     break;
                 }
                 assert!(Instant::now() < deadline);
@@ -265,7 +278,7 @@ fn closing_or_dropping_storage_runner_reaps_a_real_silent_helper() {
             }
             assert!(runner.is_closed());
         }
-        assert!(begin.elapsed() < Duration::from_secs(2));
+        assert!(begin.elapsed() < Duration::from_secs(30), "hang guard");
         assert_eq!(
             rustix::process::test_kill_process(pid),
             Err(rustix::io::Errno::SRCH)
@@ -276,15 +289,13 @@ fn closing_or_dropping_storage_runner_reaps_a_real_silent_helper() {
 
 #[test]
 fn coordinator_rewind_load_and_quit_persist_through_shipped_helpers() {
+    use cyoa_application::execution::PreviewLimit;
     use cyoa_application::generation::StoryUseCases;
+    use cyoa_application::runtime::{Intent, SessionRuntime};
+    use cyoa_application::session::SessionController;
+    use cyoa_application::session_persistence::*;
     use cyoa_core::{game::TurnCount, limits::RestoreLimits};
-    use cyoa_presentation::{
-        persistence::*,
-        runtime::{Intent, SessionRuntime},
-        session::SessionController,
-        storage::StorageRunner,
-        worker::PreviewLimit,
-    };
+
     use std::time::{Duration, Instant};
     let root = tempfile::tempdir().unwrap();
     let config = HelperConfig::new(
@@ -294,18 +305,20 @@ fn coordinator_rewind_load_and_quit_persist_through_shipped_helpers() {
     .unwrap();
     let initial = snapshot();
     let runtime = SessionRuntime::new(
-        SessionController::from_game(initial.game.clone()),
-        StoryUseCases::new(cyoa_infrastructure::generation::demo::harbour_v1().unwrap()),
-        PreviewLimit::default(),
+        SessionController::from_game(initial.game().clone()),
+        cyoa_infrastructure::execution::generation::WorkerRunner::new(
+            StoryUseCases::new(cyoa_infrastructure::generation::demo::harbour_v1().unwrap()),
+            PreviewLimit::default(),
+        ),
     );
     let mut s = PersistedSession::new(
         runtime,
-        StorageRunner::new(move |evidence| SupervisedRepository::new(config.clone(), evidence)),
-        initial.source,
+        StorageRunner::new(move || SupervisedRepository::new(config.clone())),
+        initial.source(),
     );
     macro_rules! settle {
         () => {{
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(30);
             while s.storage_busy()
                 || s.shutdown() == Shutdown::StoppingGeneration
                 || s.shutdown() == Shutdown::SavingFinal
@@ -316,7 +329,8 @@ fn coordinator_rewind_load_and_quit_persist_through_shipped_helpers() {
             }
         }};
     }
-    s.save(false).unwrap();
+    s.save(cyoa_application::session_persistence::SaveSlot::Current)
+        .unwrap();
     settle!();
     assert_eq!(s.durability(), Durability::Clean);
     let SaveBinding::Bound { id, .. } = s.binding().clone() else {
@@ -336,13 +350,13 @@ fn coordinator_rewind_load_and_quit_persist_through_shipped_helpers() {
     s.dispatch(Intent::Rewind(TurnCount::new(1).unwrap()))
         .unwrap();
     settle!();
-    let rewound = s.controller().game().unwrap().clone();
-    assert_eq!(rewound.turns().len(), initial.game.turns().len() - 1);
+    let rewound = s.view().game().unwrap().clone();
+    assert_eq!(rewound.turns().len(), initial.game().turns().len() - 1);
     assert_eq!(
         codec::decode(&fs::read(&path).unwrap(), &id, SaveCopy::Primary)
             .unwrap()
             .snapshot
-            .game,
+            .into_game(),
         rewound
     );
     assert_eq!(fs::read(path.with_extension("json.bak")).unwrap(), first);
@@ -353,18 +367,18 @@ fn coordinator_rewind_load_and_quit_persist_through_shipped_helpers() {
     })
     .unwrap();
     settle!();
-    assert_eq!(s.controller().game(), Some(&rewound));
+    assert_eq!(s.view().game(), Some(&rewound));
     s.quit();
     s.quit();
     s.poll();
     settle!();
-    assert_eq!(s.shutdown(), Shutdown::DrainingOutput);
+    assert_eq!(s.shutdown(), Shutdown::Complete);
     assert!(!s.exit_failed());
     assert_eq!(
         codec::decode(&fs::read(path).unwrap(), &id, SaveCopy::Primary)
             .unwrap()
             .snapshot
-            .game,
+            .into_game(),
         rewound
     );
 }

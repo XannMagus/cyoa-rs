@@ -7,7 +7,8 @@ transcripts for the 2026-09-25 refresh are in
 
 ## Supported profile (CLI 2.1.286, 2026-10-02)
 
-Frozen for the `ClaudeCliBackend` slice ([plan](../docs/plans/phase1-claude-adapter.md)).
+Supported by the implemented `ClaudeCliBackend`; see its
+[adapter acceptance evidence](../reviews/2026-10-02-claude-step8/README.md).
 Every statement here was observed in [`reviews/2026-10-02-claude-step1/`](../reviews/2026-10-02-claude-step1/README.md)
 (subscription auth, `authMethod: claude.ai`, no `ANTHROPIC_*` variables in the child
 environment); anything not observed is listed under "Not established" below, and the
@@ -387,6 +388,7 @@ see the linked review.
   may carry a different one.
 - **Account/tool isolation under concurrent calls** — not tested.
 - **Process-group cleanup of a descendant that retains a pipe past the
-  killed child's exit** — not directly observed; the SIGTERM probe tested
-  single-PID signaling only, not the group-kill approach item 3 will
-  implement.
+  killed child's exit** — not observed live against Claude. The supervisor has
+  implemented group-kill since Phase 1 item 3, and it is covered offline by
+  `a_descendant_retaining_the_inherited_pipe_does_not_hang_the_supervisor`; live
+  runs confirmed only direct-child cleanup.

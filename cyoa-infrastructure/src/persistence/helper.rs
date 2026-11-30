@@ -4,11 +4,13 @@ use crate::backends::process::{
     self, EnvPolicy, MaxStderrBytes, MaxStdoutBytes, ProcessBounds, ProcessSpec, RequestWorkspace,
     SupervisorError,
 };
+use crate::persistence::prepared::{PreparedWriteBytes, prepare_write};
 use cyoa_application::{
     cancellation::{CancellationSource, CancellationToken},
     persistence::*,
 };
-use serde::{Deserialize, Serialize};
+use cyoa_core::text::WorldTitle;
+use serde::Serialize;
 use std::{
     io::{self, Read, Write},
     path::PathBuf,
@@ -48,7 +50,6 @@ impl HelperConfig {
 }
 pub struct SupervisedRepository {
     config: HelperConfig,
-    evidence: PreparedWriteEvidence,
     preparation: Box<dyn Preparation>,
 }
 trait Preparation: Send {
@@ -68,258 +69,29 @@ impl Preparation for SystemPreparation {
     }
 }
 impl SupervisedRepository {
-    pub fn new(config: HelperConfig, evidence: PreparedWriteEvidence) -> Self {
+    pub fn new(config: HelperConfig) -> Self {
         Self {
             config,
-            evidence,
             preparation: Box::new(SystemPreparation),
         }
     }
 }
 
-macro_rules! mapped_enum{
-    ($wire:ident,$app:ident,[$($v:ident),+])=>{
-        #[derive(Serialize,Deserialize)]enum $wire{$($v),+}
-        impl From<$app> for $wire{fn from(value:$app)->Self{match value{$($app::$v=>Self::$v),+}}}
-        impl From<$wire> for $app{fn from(value:$wire)->Self{match value{$($wire::$v=>Self::$v),+}}}
-    };
-}
-mapped_enum!(
-    StageWire,
-    StorageStage,
-    [
-        Admission, Read, Decode, Prepare, Lock, Write, Backup, Replace, Sync, Cleanup, Worker
-    ]
-);
-mapped_enum!(
-    OperationWire,
-    StorageOperation,
-    [Create, Replace, Reconcile, Load, List, Inspect]
-);
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-enum KindWire {
-    NotFound,
-    Busy,
-    Conflict,
-    Corrupt { location: String },
-    FutureVersion { found: u32, supported: u32 },
-    Unsupported,
-    TooLarge,
-    Io,
-    Cancelled,
-    Timeout,
-    WorkerFault,
-}
-impl From<StorageFailureKind> for KindWire {
-    fn from(v: StorageFailureKind) -> Self {
-        match v {
-            StorageFailureKind::NotFound => Self::NotFound,
-            StorageFailureKind::Busy => Self::Busy,
-            StorageFailureKind::Conflict => Self::Conflict,
-            StorageFailureKind::Corrupt { location } => Self::Corrupt { location },
-            StorageFailureKind::FutureVersion { found, supported } => {
-                Self::FutureVersion { found, supported }
-            }
-            StorageFailureKind::Unsupported => Self::Unsupported,
-            StorageFailureKind::TooLarge => Self::TooLarge,
-            StorageFailureKind::Io => Self::Io,
-            StorageFailureKind::Cancelled => Self::Cancelled,
-            StorageFailureKind::Timeout => Self::Timeout,
-            StorageFailureKind::WorkerFault => Self::WorkerFault,
-        }
-    }
-}
-impl From<KindWire> for StorageFailureKind {
-    fn from(v: KindWire) -> Self {
-        match v {
-            KindWire::NotFound => Self::NotFound,
-            KindWire::Busy => Self::Busy,
-            KindWire::Conflict => Self::Conflict,
-            KindWire::Corrupt { location } => Self::Corrupt { location },
-            KindWire::FutureVersion { found, supported } => {
-                Self::FutureVersion { found, supported }
-            }
-            KindWire::Unsupported => Self::Unsupported,
-            KindWire::TooLarge => Self::TooLarge,
-            KindWire::Io => Self::Io,
-            KindWire::Cancelled => Self::Cancelled,
-            KindWire::Timeout => Self::Timeout,
-            KindWire::WorkerFault => Self::WorkerFault,
-        }
-    }
-}
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-enum VisibilityWire {
-    Unchanged,
-    Replaced { stamp: [u8; 32] },
-    Unknown,
-}
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FailureWire {
-    operation: OperationWire,
-    stage: StageWire,
-    kind: KindWire,
-    message: String,
-    visibility: VisibilityWire,
-    cleanup_errors: Vec<String>,
-}
-impl From<StorageFailure> for FailureWire {
-    fn from(v: StorageFailure) -> Self {
-        Self {
-            operation: v.operation.into(),
-            stage: v.stage.into(),
-            kind: v.kind.into(),
-            message: v.message.into(),
-            visibility: match v.visibility {
-                WriteVisibility::Unchanged => VisibilityWire::Unchanged,
-                WriteVisibility::Replaced { stamp } => VisibilityWire::Replaced {
-                    stamp: *stamp.bytes(),
-                },
-                WriteVisibility::Unknown => VisibilityWire::Unknown,
-            },
-            cleanup_errors: v.cleanup_errors.into_vec(),
-        }
-    }
-}
-impl From<FailureWire> for StorageFailure {
-    fn from(v: FailureWire) -> Self {
-        Self {
-            operation: v.operation.into(),
-            stage: v.stage.into(),
-            kind: v.kind.into(),
-            message: v.message.into(),
-            visibility: match v.visibility {
-                VisibilityWire::Unchanged => WriteVisibility::Unchanged,
-                VisibilityWire::Replaced { stamp } => WriteVisibility::Replaced {
-                    stamp: ContentStamp::new(stamp),
-                },
-                VisibilityWire::Unknown => WriteVisibility::Unknown,
-            },
-            pending: None,
-            cleanup_errors: v.cleanup_errors.into(),
-        }
-    }
-}
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Request {
-    version: u32,
-    data: PathBuf,
-    intent: IntentWire,
-}
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-enum IntentWire {
-    Read {
-        id: String,
-        backup: bool,
-    },
-    List {
-        after: Option<String>,
-        limit: u8,
-    },
-    Apply {
-        id: String,
-        previous: Option<[u8; 32]>,
-        stamp: [u8; 32],
-        document: String,
-        operation: OperationWire,
-    },
-}
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Reply {
-    version: u32,
-    result: Result<OutputWire, FailureWire>,
-}
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-enum OutputWire {
-    Document(String),
-    Receipt {
-        stamp: [u8; 32],
-        revision: u64,
-        seconds: i64,
-        nanos: u32,
-    },
-    Page {
-        entries: Vec<RowWire>,
-        next: Option<String>,
-    },
-}
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RowWire {
-    id: String,
-    status: ListingWire,
-    backup: bool,
-}
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-enum ListingWire {
-    Valid {
-        title: String,
-        seconds: i64,
-        nanos: u32,
-        count: usize,
-        demo: bool,
-    },
-    Corrupt,
-    FutureVersion {
-        version: u32,
-    },
-    Unreadable,
-    Busy,
-    BackupOnly,
-}
-impl From<SaveListing> for RowWire {
-    fn from(v: SaveListing) -> Self {
-        Self {
-            id: v.id.as_str().into(),
-            backup: v.backup_available,
-            status: match v.status {
-                SaveListingStatus::Valid {
-                    title,
-                    saved_at,
-                    turn_count,
-                    source,
-                } => ListingWire::Valid {
-                    title,
-                    seconds: saved_at.unix_seconds(),
-                    nanos: saved_at.nanoseconds(),
-                    count: turn_count,
-                    demo: matches!(source, StorySource::Demo { .. }),
-                },
-                SaveListingStatus::Corrupt => ListingWire::Corrupt,
-                SaveListingStatus::FutureVersion { version } => {
-                    ListingWire::FutureVersion { version }
-                }
-                SaveListingStatus::Unreadable => ListingWire::Unreadable,
-                SaveListingStatus::Busy => ListingWire::Busy,
-                SaveListingStatus::BackupOnly => ListingWire::BackupOnly,
-            },
-        }
-    }
-}
+mod wire;
+use wire::*;
+
 fn boundary(op: StorageOperation, message: impl Into<String>) -> StorageFailure {
-    StorageFailure {
-        operation: op,
-        stage: StorageStage::Worker,
-        kind: StorageFailureKind::WorkerFault,
-        message: message.into().into(),
-        visibility: WriteVisibility::Unchanged,
-        pending: None,
-        cleanup_errors: Box::default(),
-    }
+    StorageFailure::new(
+        op,
+        StorageStage::Worker,
+        StorageFailureKind::WorkerFault,
+        message.into(),
+    )
 }
 fn preparation_failure(op: StorageOperation, error: io::Error) -> StorageFailure {
-    let mut failure = boundary(op, error.to_string());
-    failure.stage = StorageStage::Prepare;
-    failure.kind = StorageFailureKind::Io;
-    failure
+    boundary(op, error.to_string())
+        .with_stage(StorageStage::Prepare)
+        .with_kind(StorageFailureKind::Io)
 }
 fn check(cancel: &CancellationToken, op: StorageOperation) -> Result<(), StorageFailure> {
     if cancel.is_cancelled() {
@@ -355,8 +127,9 @@ fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
     if bytes.len() > MAX_HELPER_BYTES {
         return Err(io::Error::other("helper document exceeds 160 MiB"));
     }
-    let value = codec::unique_value(bytes).map_err(io::Error::other)?;
-    serde_json::from_value(value).map_err(io::Error::other)
+    // Validate uniqueness without a value tree, then deserialize the bytes once.
+    crate::json::reject_duplicate_keys(bytes).map_err(io::Error::other)?;
+    serde_json::from_slice(bytes).map_err(io::Error::other)
 }
 struct Limited {
     bytes: Vec<u8>,
@@ -424,7 +197,8 @@ fn execute(request: Request) -> Result<OutputWire, StorageFailure> {
                 .map(SaveId::new)
                 .transpose()
                 .map_err(|e| boundary(StorageOperation::List, e.to_string()))?;
-            let page = SavePage::new(after, limit)
+            let page = PageSize::new(limit)
+                .map(|size| SavePage::new(after, size))
                 .map_err(|e| boundary(StorageOperation::List, e.to_string()))?;
             let result = repo.list(page, &token)?;
             Ok(OutputWire::Page {
@@ -447,7 +221,7 @@ fn execute(request: Request) -> Result<OutputWire, StorageFailure> {
                 return Err(boundary(operation, "invalid write operation"));
             }
             let id = SaveId::new(id).map_err(|e| boundary(operation, e.to_string()))?;
-            let pending = PendingWrite::new(
+            let pending = prepare_write(
                 id,
                 previous.map(ContentStamp::new),
                 ContentStamp::new(stamp),
@@ -466,12 +240,11 @@ fn execute(request: Request) -> Result<OutputWire, StorageFailure> {
 }
 #[cfg(not(target_os = "linux"))]
 fn execute(_: Request) -> Result<OutputWire, StorageFailure> {
-    let mut e = boundary(
+    Err(boundary(
         StorageOperation::Load,
         "storage helper supported on Linux only",
-    );
-    e.kind = StorageFailureKind::Unsupported;
-    Err(e)
+    )
+    .with_kind(StorageFailureKind::Unsupported))
 }
 
 impl SupervisedRepository {
@@ -497,9 +270,8 @@ impl SupervisedRepository {
             .checked_sub(started.elapsed())
             .filter(|d| !d.is_zero())
             .ok_or_else(|| {
-                let mut e = boundary(op, "storage operation deadline expired before dispatch");
-                e.kind = StorageFailureKind::Timeout;
-                e
+                boundary(op, "storage operation deadline expired before dispatch")
+                    .with_kind(StorageFailureKind::Timeout)
             })?;
         let bounds = ProcessBounds::new(
             remaining,
@@ -528,60 +300,50 @@ impl SupervisedRepository {
                 }
             },
         );
-        let mut apply_transport_error = |error: SupervisorError| {
-            let unlaunched = !launched(&error);
-            let mut failure = boundary(op, error.to_string());
-            failure.kind = transport_kind(&error);
-            if let SupervisorError::Cleanup { failures, .. } = &error {
-                failure.cleanup_errors = failures.iter().map(ToString::to_string).collect();
+        // A mutating request that reached a helper may have changed disk.
+        let unknown_if_writing = |failure: StorageFailure| {
+            if pending.is_some() {
+                failure.visibility_unknown()
+            } else {
+                failure
             }
-            if pending.is_some() && !unlaunched {
-                failure.visibility = WriteVisibility::Unknown;
-            }
-            failure
         };
-        let outcome = result.map_err(&mut apply_transport_error)?;
-        let reply: Reply = parse(outcome.diagnostics.stdout()).map_err(|e| {
-            let mut error = boundary(op, e.to_string());
-            if pending.is_some() {
-                error.visibility = WriteVisibility::Unknown;
+        let apply_transport_error = |error: SupervisorError| {
+            let unlaunched = !launched(&error);
+            let mut failure = boundary(op, error.to_string()).with_kind(transport_kind(&error));
+            if let SupervisorError::Cleanup { failures, .. } = &error {
+                failure = failure.with_cleanup_errors(failures.iter().map(ToString::to_string));
             }
-            error
-        })?;
+            if unlaunched {
+                failure
+            } else {
+                unknown_if_writing(failure)
+            }
+        };
+        let outcome = result.map_err(apply_transport_error)?;
+        let reply: Reply = parse(outcome.diagnostics.stdout())
+            .map_err(|e| unknown_if_writing(boundary(op, e.to_string())))?;
         if started.elapsed() >= self.config.bounds.deadline() {
-            let mut error = boundary(
-                op,
-                "storage operation deadline expired while decoding reply",
-            );
-            error.kind = StorageFailureKind::Timeout;
-            if pending.is_some() {
-                error.visibility = WriteVisibility::Unknown;
-            }
-            return Err(error);
+            return Err(unknown_if_writing(
+                boundary(
+                    op,
+                    "storage operation deadline expired while decoding reply",
+                )
+                .with_kind(StorageFailureKind::Timeout),
+            ));
         }
         if reply.version != 1 {
-            let mut error = boundary(op, "unsupported helper reply version");
-            if pending.is_some() {
-                error.visibility = WriteVisibility::Unknown;
-            }
-            return Err(error);
+            return Err(unknown_if_writing(boundary(
+                op,
+                "unsupported helper reply version",
+            )));
         }
-        reply.result.map_err(|e| {
-            let mut error: StorageFailure = e.into();
-            let invalid_visibility = match (&error.visibility, pending) {
-                (WriteVisibility::Replaced { stamp }, Some(attempt)) => {
-                    *stamp != attempt.intended_stamp()
-                }
-                (WriteVisibility::Replaced { .. } | WriteVisibility::Unknown, None) => true,
-                _ => false,
-            };
-            if error.operation != op || invalid_visibility {
-                error = boundary(op, "helper error operation or visibility mismatch");
-                if pending.is_some() {
-                    error.visibility = WriteVisibility::Unknown;
-                }
-            }
-            error
+        reply.result.map_err(|e| match e.into_failure(pending) {
+            Some(error) if error.operation() == op => error,
+            _ => unknown_if_writing(boundary(
+                op,
+                "helper error operation or visibility mismatch",
+            )),
         })
     }
     fn prepare(
@@ -604,23 +366,20 @@ impl SupervisedRepository {
                 saved_at,
             },
         )
-        .map_err(|e| {
-            let mut error = super::repository::decode_failure(op, e);
-            error.stage = StorageStage::Prepare;
-            error
-        })?;
-        PendingWrite::new(id, previous, codec::stamp(&bytes), bytes)
+        .map_err(|e| super::repository::decode_failure(op, e).with_stage(StorageStage::Prepare))?;
+        prepare_write(id, previous, codec::stamp(&bytes), bytes)
             .map_err(|e| boundary(op, e.to_string()))
     }
     fn apply(
         &self,
         pending: PendingWrite,
+        prepared: &dyn AttemptObserver<PendingWrite>,
         op: StorageOperation,
         cancel: &CancellationToken,
         started: Instant,
     ) -> Result<SaveReceipt, StorageFailure> {
-        // The owning runner has this evidence before any mutating child exists.
-        self.evidence.publish(pending.clone());
+        // The caller has this evidence before any mutating child exists.
+        prepared.publish(pending.clone());
         let result = (|| {
             let document = String::from_utf8(pending.bytes().to_vec())
                 .map_err(|e| boundary(op, e.to_string()))?;
@@ -658,17 +417,11 @@ impl SupervisedRepository {
                         stamp: intended.stamp,
                     })
                 }
-                _ => {
-                    let mut e = boundary(op, "helper receipt does not match prepared write");
-                    e.visibility = WriteVisibility::Unknown;
-                    Err(e)
-                }
+                _ => Err(boundary(op, "helper receipt does not match prepared write")
+                    .visibility_unknown()),
             }
         })();
-        result.map_err(|mut e| {
-            e.pending = Some(Box::new(pending));
-            e
-        })
+        result.map_err(|e| e.prepared(pending))
     }
     fn read(
         &self,
@@ -693,10 +446,11 @@ impl SupervisedRepository {
                     .map_err(|e| super::repository::decode_failure(op, e))?;
                 check(cancel, op)?;
                 if started.elapsed() >= self.config.bounds.deadline() {
-                    let mut error =
-                        boundary(op, "storage operation deadline expired while decoding save");
-                    error.kind = StorageFailureKind::Timeout;
-                    return Err(error);
+                    return Err(boundary(
+                        op,
+                        "storage operation deadline expired while decoding save",
+                    )
+                    .with_kind(StorageFailureKind::Timeout));
                 }
                 Ok(stored)
             }
@@ -704,44 +458,35 @@ impl SupervisedRepository {
         }
     }
 }
-impl GameRepository for SupervisedRepository {
+impl cyoa_core::persistence::GameRepository for SupervisedRepository {
+    type Context = cyoa_application::cancellation::CancellationToken;
+    type Failure = cyoa_application::persistence::StorageFailure;
+    type Attempt = cyoa_application::persistence::PendingWrite;
+    type Stored = cyoa_application::persistence::StoredGame;
+
     fn create(
         &mut self,
         snapshot: SaveSnapshot,
+        prepared: &dyn AttemptObserver<PendingWrite>,
         cancel: &CancellationToken,
     ) -> Result<SaveReceipt, StorageFailure> {
         let op = StorageOperation::Create;
         let started = Instant::now();
         check(cancel, op)?;
-        for _ in 0..8 {
+        for _ in 0..super::save_id::COLLISION_ATTEMPTS {
             let random = self
                 .preparation
                 .random()
                 .map_err(|e| preparation_failure(op, e))?;
-            let suffix = random
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>();
-            let title = snapshot.game.world().outline().title().as_str();
-            let mut slug = String::new();
-            for c in title.chars() {
-                if c.is_ascii_alphanumeric() {
-                    if slug.len() == 40 {
-                        break;
-                    }
-                    slug.push(c.to_ascii_lowercase());
-                } else if !slug.is_empty() && !slug.ends_with('-') && slug.len() < 40 {
-                    slug.push('-');
-                }
-            }
-            let slug = slug.trim_end_matches('-');
-            let slug = if slug.is_empty() { "story" } else { slug };
-            let id = SaveId::new(format!("{slug}-{suffix}")).expect("generated grammar");
+            let id = super::save_id::generated_save_id(
+                snapshot.game().world().outline().title().as_str(),
+                random,
+            );
             let pending = self.prepare(&snapshot, id, None, SaveRevision::new(1).unwrap(), op)?;
-            match self.apply(pending, op, cancel, started) {
+            match self.apply(pending, prepared, op, cancel, started) {
                 Err(e)
-                    if e.kind == StorageFailureKind::Conflict
-                        && e.visibility == WriteVisibility::Unchanged =>
+                    if e.kind() == StorageFailureKind::Conflict
+                        && e.visibility() == WriteVisibility::Unchanged =>
                 {
                     continue;
                 }
@@ -754,6 +499,7 @@ impl GameRepository for SupervisedRepository {
         &mut self,
         target: SaveTarget,
         snapshot: SaveSnapshot,
+        prepared: &dyn AttemptObserver<PendingWrite>,
         cancel: &CancellationToken,
     ) -> Result<SaveReceipt, StorageFailure> {
         let op = StorageOperation::Replace;
@@ -761,34 +507,40 @@ impl GameRepository for SupervisedRepository {
         check(cancel, op)?;
         let old = self
             .read(&target.id, SaveCopy::Primary, cancel, started)
-            .map_err(|mut e| {
-                e.operation = op;
-                if e.kind == StorageFailureKind::NotFound {
-                    e.kind = StorageFailureKind::Conflict;
+            .map_err(|e| {
+                let e = e.with_operation(op);
+                if e.kind() == StorageFailureKind::NotFound {
+                    e.with_kind(StorageFailureKind::Conflict)
+                } else {
+                    e
                 }
-                e
             })?;
         if old.stamp != target.expected_stamp {
-            let mut e = boundary(op, "save changed; create a save copy");
-            e.kind = StorageFailureKind::Conflict;
-            return Err(e);
+            return Err(boundary(op, "save changed; create a save copy")
+                .with_kind(StorageFailureKind::Conflict));
         }
         let revision = old.metadata.revision.next().map_err(|e| {
-            let mut error = boundary(op, e.to_string());
-            error.kind = StorageFailureKind::Conflict;
-            error.stage = StorageStage::Prepare;
-            error
+            boundary(op, e.to_string())
+                .with_kind(StorageFailureKind::Conflict)
+                .with_stage(StorageStage::Prepare)
         })?;
         let pending = self.prepare(&snapshot, target.id, Some(old.stamp), revision, op)?;
-        self.apply(pending, op, cancel, started)
+        self.apply(pending, prepared, op, cancel, started)
     }
     fn reconcile(
         &mut self,
         pending: PendingWrite,
+        prepared: &dyn AttemptObserver<PendingWrite>,
         cancel: &CancellationToken,
     ) -> Result<SaveReceipt, StorageFailure> {
         check(cancel, StorageOperation::Reconcile)?;
-        self.apply(pending, StorageOperation::Reconcile, cancel, Instant::now())
+        self.apply(
+            pending,
+            prepared,
+            StorageOperation::Reconcile,
+            cancel,
+            Instant::now(),
+        )
     }
     fn load(
         &mut self,
@@ -798,6 +550,8 @@ impl GameRepository for SupervisedRepository {
     ) -> Result<StoredGame, StorageFailure> {
         self.read(id, copy, cancel, Instant::now())
     }
+}
+impl cyoa_application::persistence::SaveQueries for SupervisedRepository {
     fn list(
         &mut self,
         page: SavePage,
@@ -805,7 +559,7 @@ impl GameRepository for SupervisedRepository {
     ) -> Result<SavePageResult, StorageFailure> {
         let op = StorageOperation::List;
         let after = page.after().cloned();
-        let limit = page.limit();
+        let limit = page.size().get();
         let output = self.call(
             IntentWire::List {
                 after: after.as_ref().map(|id| id.as_str().into()),
@@ -819,7 +573,7 @@ impl GameRepository for SupervisedRepository {
         let OutputWire::Page { entries, next } = output else {
             return Err(boundary(op, "helper returned wrong output kind"));
         };
-        if entries.len() > limit as usize {
+        if entries.len() > usize::from(limit) {
             return Err(boundary(op, "helper exceeded page size"));
         }
         let mut rows = vec![];
@@ -831,54 +585,65 @@ impl GameRepository for SupervisedRepository {
                 return Err(boundary(op, "helper listing is unordered"));
             }
             let status = match row.status {
-                ListingWire::Valid {
-                    title,
-                    seconds,
-                    nanos,
-                    count,
-                    demo,
-                } => {
-                    let at =
-                        SavedAt::new(seconds, nanos).map_err(|e| boundary(op, e.to_string()))?;
-                    if title.trim().is_empty() || at.nanoseconds() != nanos || (demo && count > 5) {
-                        return Err(boundary(op, "helper listing metadata invalid"));
-                    }
-                    SaveListingStatus::Valid {
-                        title,
-                        saved_at: at,
-                        turn_count: count,
-                        source: if demo {
-                            StorySource::Demo {
-                                scenario: DemoScenarioId::HarbourV1,
+                ListingWire::Inspected { primary, backup } => SaveListingStatus::Inspected {
+                    backup: if backup {
+                        BackupCopy::Present
+                    } else {
+                        BackupCopy::Absent
+                    },
+                    primary: match primary {
+                        PrimaryWire::Valid {
+                            title,
+                            seconds,
+                            nanos,
+                            count,
+                            demo,
+                        } => {
+                            let at = SavedAt::new(seconds, nanos)
+                                .map_err(|e| boundary(op, e.to_string()))?;
+                            let title = WorldTitle::new(title)
+                                .map_err(|_| boundary(op, "helper listing metadata invalid"))?;
+                            let source = if demo {
+                                StorySource::Demo {
+                                    scenario: DemoScenarioId::HarbourV1,
+                                }
+                            } else {
+                                StorySource::Live
+                            };
+                            if at.nanoseconds() != nanos || !source.admits(count) {
+                                return Err(boundary(op, "helper listing metadata invalid"));
                             }
-                        } else {
-                            StorySource::Live
-                        },
-                    }
-                }
-                ListingWire::Corrupt => SaveListingStatus::Corrupt,
-                ListingWire::FutureVersion { version } if version > 1 => {
-                    SaveListingStatus::FutureVersion { version }
-                }
-                ListingWire::FutureVersion { .. } => {
-                    return Err(boundary(op, "invalid future version"));
-                }
-                ListingWire::Unreadable => SaveListingStatus::Unreadable,
+                            PrimaryCopy::Valid(SaveSummary {
+                                title,
+                                saved_at: at,
+                                turns: SavedTurnCount::new(count),
+                                source,
+                            })
+                        }
+                        PrimaryWire::Missing => PrimaryCopy::Missing,
+                        PrimaryWire::Corrupt => PrimaryCopy::Corrupt,
+                        PrimaryWire::FutureVersion { version } => {
+                            match SaveFormatVersion::new(version) {
+                                Ok(version) if version > super::migrations::CURRENT => {
+                                    PrimaryCopy::FutureVersion { version }
+                                }
+                                _ => return Err(boundary(op, "invalid future version")),
+                            }
+                        }
+                        PrimaryWire::Unreadable => PrimaryCopy::Unreadable,
+                    },
+                },
                 ListingWire::Busy => SaveListingStatus::Busy,
-                ListingWire::BackupOnly => SaveListingStatus::BackupOnly,
+                ListingWire::Unreadable => SaveListingStatus::Unreadable,
             };
-            rows.push(SaveListing {
-                id,
-                status,
-                backup_available: row.backup,
-            });
+            rows.push(SaveListing { id, status });
         }
         let next = next
             .map(SaveId::new)
             .transpose()
             .map_err(|e| boundary(op, e.to_string()))?;
         if next.is_some()
-            && (rows.len() != limit as usize || rows.last().map(|row| &row.id) != next.as_ref())
+            && (rows.len() != usize::from(limit) || rows.last().map(|row| &row.id) != next.as_ref())
         {
             return Err(boundary(op, "helper listing cursor invalid"));
         }
@@ -892,6 +657,22 @@ impl GameRepository for SupervisedRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn helper_versions_round_trip_and_a_zero_version_is_a_helper_fault() {
+        let found = SaveFormatVersion::new(3).unwrap();
+        let supported = super::super::migrations::CURRENT;
+        let wire = KindWire::from(StorageFailureKind::FutureVersion { found, supported });
+        assert_eq!(
+            StorageFailureKind::from(wire),
+            StorageFailureKind::FutureVersion { found, supported }
+        );
+        for (found, supported) in [(0, 1), (2, 0)] {
+            assert_eq!(
+                StorageFailureKind::from(KindWire::FutureVersion { found, supported }),
+                StorageFailureKind::WorkerFault
+            );
+        }
+    }
     #[test]
     fn private_protocol_rejects_duplicate_keys_unknown_fields_versions_and_wrong_shapes_before_disk()
      {
@@ -963,19 +744,22 @@ mod tests {
             let mut repo = SupervisedRepository::new(
                 HelperConfig::new(root.path().join("absent-helper"), root.path().join("data"))
                     .unwrap(),
-                evidence.clone(),
             );
             repo.preparation = Box::new(BrokenPreparation { entropy });
             let error = repo
-                .create(snapshot.clone(), &CancellationSource::default().token())
+                .create(
+                    snapshot.clone(),
+                    &evidence,
+                    &CancellationSource::default().token(),
+                )
                 .unwrap_err();
-            assert_eq!(error.kind, StorageFailureKind::Io);
-            assert_eq!(error.stage, StorageStage::Prepare);
-            assert_eq!(error.visibility, WriteVisibility::Unchanged);
-            assert!(error.pending.is_none());
+            assert_eq!(error.kind(), StorageFailureKind::Io);
+            assert_eq!(error.stage(), StorageStage::Prepare);
+            assert_eq!(error.visibility(), WriteVisibility::Unchanged);
+            assert!(error.pending().is_none());
             assert!(evidence.pending().is_none());
             assert_eq!(
-                &*error.message,
+                error.message(),
                 if entropy {
                     "entropy unavailable"
                 } else {

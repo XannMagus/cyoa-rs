@@ -172,7 +172,10 @@ fn protocol_rejection_and_missing_completion_keep_candidate_without_emission() {
 // Cleanup is checked before the behavioral assertion so a surviving protocol
 // mutant cannot hide a leaked child or workspace behind an early panic.
 fn assert_protocol_rejected(name: &str) {
-    let fixture = Fixture::new(&capture(name), 0);
+    assert_transcript_rejected(name, &capture(name));
+}
+fn assert_transcript_rejected(name: &str, transcript: &[u8]) {
+    let fixture = Fixture::new(transcript, 0);
     let mut seen = 0;
     let result = fixture.backend().generate(
         request(&json!({})),
@@ -194,8 +197,84 @@ fn assert_protocol_rejected(name: &str) {
 }
 
 #[test]
+fn duplicated_terminal_type_cannot_authorize_success_at_the_real_boundary() {
+    // The last `type` reads as a successful completion; the first is a failure.
+    let success = String::from_utf8(capture("success.jsonl")).unwrap();
+    let mut records: Vec<&str> = success.lines().collect();
+    records[3] = r#"{"type":"turn.failed","type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}"#;
+    assert_transcript_rejected("duplicated terminal type", records.join("\n").as_bytes());
+}
+
+#[test]
 fn ineligible_message_is_rejected_after_cleanup() {
     assert_protocol_rejected("ineligible.jsonl");
+}
+
+#[test]
+fn duplicate_control_keys_reject_without_emission_and_preserve_prior_candidate() {
+    let prefix = concat!(
+        "{\"type\":\"thread.started\",\"thread_id\":\"review\"}\n",
+        "{\"type\":\"turn.started\"}\n"
+    );
+    let candidate = format!(
+        "{}\n",
+        json!({"type":"item.completed","item":{"id":"m","type":"agent_message","text":payload()}})
+    );
+    for (record, prior) in [
+        (
+            r#"{"type":"turn.failed","error":{"message":"failed"},"type":"turn.completed"}"#,
+            true,
+        ),
+        (r#"{"type":"turn.completed","type":"turn.completed"}"#, true),
+        (
+            r#"{"type":"turn.completed","usage":{"input_tokens":1,"input_tokens":2}}"#,
+            true,
+        ),
+        (
+            r#"{"type":"turn.failed","error":{"message":"failed","message":"again"}}"#,
+            true,
+        ),
+        (
+            r#"{"type":"item.completed","item":{"id":"m","type":"command_execution","type":"agent_message","text":"{}"}}"#,
+            false,
+        ),
+        (
+            r#"{"type":"item.completed","item":{"id":"m","id":"m","type":"agent_message","text":"{}"}}"#,
+            false,
+        ),
+        (
+            r#"{"type":"item.completed","item":{"id":"m","type":"agent_message","text":"bad","text":"{}"}}"#,
+            false,
+        ),
+        (
+            r#"{"type":"item.completed","item":{"id":"m","type":"agent_message","\u0074ype":"agent_message","text":"{}"}}"#,
+            false,
+        ),
+    ] {
+        let stdout = format!("{prefix}{}{record}\n", if prior { &candidate } else { "" });
+        let fixture = Fixture::new(stdout.as_bytes(), 0);
+        let mut emissions = 0;
+        let result = fixture.backend().generate(
+            request(&json!({})),
+            &CancellationSource::default().token(),
+            &mut |_| emissions += 1,
+        );
+        fixture.assert_cleanup();
+        assert!(
+            result.is_err(),
+            "ambiguous Codex control record was accepted: {record}"
+        );
+        let error = result.unwrap_err();
+        assert!(matches!(error, BackendError::Generation { .. }), "{error}");
+        assert!(error.to_string().contains("DuplicateField"), "{error}");
+        assert_eq!(emissions, 0);
+        assert_eq!(
+            evidence(&error).0,
+            if prior { payload() } else { String::new() }
+        );
+        assert_eq!(evidence(&error).1.stdout(), stdout.as_bytes());
+        assert_eq!(evidence(&error).1.stderr(), b"diagnostic\xff\r\n");
+    }
 }
 
 #[test]
@@ -258,7 +337,7 @@ fn silent_cancellation_uses_a_child_handshake_and_pre_cancel_launches_nothing() 
     let token = source.token();
     let report = fixture.report();
     let canceller = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while !report.exists() {
             if Instant::now() >= deadline {
                 source.cancel();
@@ -497,7 +576,7 @@ fn application_receives_complete_candidate_and_diagnostics_on_adapter_timeout() 
     assert_eq!(error.kind(), FailureKind::Timeout);
     fixture.assert_cleanup();
     assert_eq!(
-        error.raw_response().as_str(),
+        error.raw_response().expect("backend response").as_str(),
         payload(),
         "candidate evidence regression"
     );

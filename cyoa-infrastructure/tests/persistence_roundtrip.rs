@@ -87,20 +87,19 @@ fn frozen_full_story_roundtrip_preserves_complete_state_exact_audit_and_next_rew
     for i in 0..5 {
         if i == 2 {
             let before = game.clone();
-            let error = cases
+            let failed = cases
                 .take_turn(
-                    &mut game,
+                    game,
                     TurnDirection::Player(PlayerInput::new("Sail onward").unwrap()),
                     &token,
                     &mut |_| {},
                 )
                 .unwrap_err();
+            game = failed.state;
+            let error = failed.failure;
             assert_eq!(error.kind(), FailureKind::Transport);
             assert_eq!(game, before);
-            let snapshot = SaveSnapshot {
-                game: game.clone(),
-                source: StorySource::Live,
-            };
+            let snapshot = SaveSnapshot::new(game.clone(), StorySource::Live).unwrap();
             let metadata = SaveMetadata {
                 id: id(),
                 revision: SaveRevision::new(1).unwrap(),
@@ -115,14 +114,16 @@ fn frozen_full_story_roundtrip_preserves_complete_state_exact_audit_and_next_rew
         if i == 3 {
             let before = game.clone();
             let cancellation = source();
-            let error = cases
+            let failed = cases
                 .take_turn(
-                    &mut game,
+                    game,
                     TurnDirection::Player(PlayerInput::new("Sail onward").unwrap()),
                     &cancellation.token(),
                     &mut |_| cancellation.cancel(),
                 )
                 .unwrap_err();
+            game = failed.state;
+            let error = failed.failure;
             assert_eq!(error.kind(), FailureKind::Cancelled);
             assert_eq!(game, before);
         }
@@ -131,8 +132,8 @@ fn frozen_full_story_roundtrip_preserves_complete_state_exact_audit_and_next_rew
         } else {
             TurnDirection::Player(PlayerInput::new("Sail onward").unwrap())
         };
-        cases
-            .take_turn(&mut game, direction, &token, &mut |_| {})
+        game = cases
+            .take_turn(game, direction, &token, &mut |_| {})
             .unwrap();
     }
     // Enrich existing records with independently specified historical audit
@@ -194,7 +195,8 @@ fn frozen_full_story_roundtrip_preserves_complete_state_exact_audit_and_next_rew
     )
     .unwrap();
     assert_eq!(
-        game, frozen.snapshot.game,
+        game,
+        *frozen.snapshot.game(),
         "independent frozen full-story fixture differs from actual generated story"
     );
     assert_eq!(events(&game), ["C", "D", "E", "F"]);
@@ -213,11 +215,11 @@ fn frozen_full_story_roundtrip_preserves_complete_state_exact_audit_and_next_rew
     assert_eq!(loaded.metadata, frozen.metadata);
     assert_eq!(loaded.stamp, stamp(&bytes));
     assert_eq!(loaded.copy, SaveCopy::Backup);
-    for (record, raw) in loaded.snapshot.game.turns().iter().zip(raws) {
+    for (record, raw) in loaded.snapshot.game().turns().iter().zip(raws) {
         assert_eq!(record.raw_response().as_str().as_bytes(), raw.as_bytes());
     }
     assert_eq!(
-        loaded.snapshot.game.turns()[2]
+        loaded.snapshot.game().turns()[2]
             .prompt_trace()
             .unwrap()
             .prompt
@@ -225,9 +227,14 @@ fn frozen_full_story_roundtrip_preserves_complete_state_exact_audit_and_next_rew
             .as_bytes(),
         b"\r\nPrompt \"quoted\"\r\n"
     );
-    assert!(loaded.snapshot.game.turns()[0].provenance().cost.is_none());
+    assert!(
+        loaded.snapshot.game().turns()[0]
+            .provenance()
+            .cost
+            .is_none()
+    );
     assert_eq!(
-        loaded.snapshot.game.turns()[1]
+        loaded.snapshot.game().turns()[1]
             .provenance()
             .cost
             .as_ref()
@@ -240,7 +247,13 @@ fn frozen_full_story_roundtrip_preserves_complete_state_exact_audit_and_next_rew
     // The frozen fixture remains the independent oracle for every game field.
     let root = tempfile::tempdir().unwrap();
     let mut repository = LocalRepository::new(root.path().into()).unwrap();
-    let receipt = repository.create(loaded.snapshot.clone(), &token).unwrap();
+    let receipt = repository
+        .create(
+            loaded.snapshot.clone(),
+            &PreparedWriteEvidence::default(),
+            &token,
+        )
+        .unwrap();
     let primary = root
         .path()
         .join("saves")
@@ -254,14 +267,9 @@ fn frozen_full_story_roundtrip_preserves_complete_state_exact_audit_and_next_rew
         disk_game.snapshot, frozen.snapshot,
         "complete story disk reconstruction must retain all fields"
     );
-    let mut restored = disk_game.snapshot.game;
-    cases
-        .rewind(&mut restored, TurnCount::new(3).unwrap())
-        .unwrap();
-    let rewound = SaveSnapshot {
-        game: restored.clone(),
-        source: StorySource::Live,
-    };
+    let mut restored = disk_game.snapshot.into_game();
+    restored.rewind(TurnCount::new(3).unwrap()).unwrap();
+    let rewound = SaveSnapshot::new(restored.clone(), StorySource::Live).unwrap();
     let receipt = repository
         .replace(
             SaveTarget {
@@ -269,6 +277,7 @@ fn frozen_full_story_roundtrip_preserves_complete_state_exact_audit_and_next_rew
                 expected_stamp: receipt.stamp,
             },
             rewound.clone(),
+            &PreparedWriteEvidence::default(),
             &token,
         )
         .unwrap();
@@ -281,7 +290,7 @@ fn frozen_full_story_roundtrip_preserves_complete_state_exact_audit_and_next_rew
         .load(&receipt.metadata.id, SaveCopy::Primary, &token)
         .unwrap();
     assert_eq!(reloaded.snapshot, rewound);
-    restored = reloaded.snapshot.game;
+    restored = reloaded.snapshot.into_game();
     assert_eq!(events(&restored), ["A", "B", "C"]);
     assert_eq!(
         restored
@@ -321,9 +330,9 @@ fn frozen_full_story_roundtrip_preserves_complete_state_exact_audit_and_next_rew
             "next prompt missing {expected}"
         );
     }
-    cases
+    restored = cases
         .take_turn(
-            &mut restored,
+            restored,
             TurnDirection::Player(PlayerInput::new("Sail onward").unwrap()),
             &token,
             &mut |_| {},
@@ -331,10 +340,7 @@ fn frozen_full_story_roundtrip_preserves_complete_state_exact_audit_and_next_rew
         .unwrap();
     assert_eq!(events(&restored), ["A", "B", "C", "F"]);
     let before_continuation = std::fs::read(&primary).unwrap();
-    let continued = SaveSnapshot {
-        game: restored.clone(),
-        source: StorySource::Live,
-    };
+    let continued = SaveSnapshot::new(restored.clone(), StorySource::Live).unwrap();
     let receipt = repository
         .replace(
             SaveTarget {
@@ -342,6 +348,7 @@ fn frozen_full_story_roundtrip_preserves_complete_state_exact_audit_and_next_rew
                 expected_stamp: receipt.stamp,
             },
             continued.clone(),
+            &PreparedWriteEvidence::default(),
             &token,
         )
         .unwrap();
@@ -385,16 +392,16 @@ fn zero_turn_selected_second_playable_roundtrip_restores_one_opening_request() {
     let mut game = decode(&bytes, &id(), SaveCopy::Primary)
         .unwrap()
         .snapshot
-        .game;
+        .into_game();
     assert_eq!(game.protagonist().description().as_str(), "A mason");
     assert!(game.turns().is_empty());
     let mut cases = StoryUseCases::new(GenerationEngine::new(
         ScriptedBackend::new([Ok(data()["turns"][0].to_string())]),
         GenerationTemplates::bundled().unwrap(),
     ));
-    cases
+    game = cases
         .take_turn(
-            &mut game,
+            game,
             TurnDirection::Continue,
             &source().token(),
             &mut |_| {},

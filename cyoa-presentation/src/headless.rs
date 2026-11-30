@@ -1,11 +1,11 @@
 //! Append-only terminal view over the canonical session controller.
-use crate::{
-    commands::{PersistenceCommand, persistence_command},
-    persistence::{HeadlessSession, PersistenceEvent, SaveBinding, Shutdown},
+use crate::commands::{PersistenceCommand, persistence_command};
+use cyoa_application::{generation::TurnDirection, persistence::*};
+use cyoa_application::{
     runtime::Intent,
     session::{Acceptance, Failure, Phase, Stage},
+    session_persistence::{ApplicationSession, PersistenceEvent, SaveBinding, Shutdown},
 };
-use cyoa_application::{generation::TurnDirection, persistence::*};
 use cyoa_core::{
     text::{Brief, PlayerInput, WorldDescription, WorldTitle},
     world::{PlayablePosition, WorldOutline},
@@ -50,7 +50,7 @@ const HELP: &str = "Commands: /help /quit /cancel /retry /inspect /diagnostics /
 /// Sinks must be nonblocking and unbuffered (the Linux terminal guards provide
 /// this). Order is preserved within each stream, not between stdout and stderr.
 pub fn run(
-    runtime: &mut dyn HeadlessSession,
+    runtime: &mut dyn ApplicationSession,
     input: &mut dyn Input,
     story: &mut dyn Write,
     control: &mut dyn Write,
@@ -64,10 +64,7 @@ pub fn run(
     // input and the healthy output sink while both owned workers finish.
     let mut story_ok = !story.is_faulted();
     let mut control_ok = !control.is_faulted();
-    while !matches!(
-        runtime.shutdown(),
-        Shutdown::DrainingOutput | Shutdown::Closed
-    ) {
+    while !matches!(runtime.shutdown(), Shutdown::Complete) {
         if let Ok(InputEvent::Interrupt | InputEvent::Eof) = input.poll(Duration::from_millis(25)) {
             let _ = runtime.dispatch(Intent::Quit);
         }
@@ -91,9 +88,37 @@ pub fn run(
     result
 }
 fn drive(
-    runtime: &mut dyn HeadlessSession,
+    runtime: &mut dyn ApplicationSession,
     input: &mut dyn Input,
     story: &mut QueuedOutput<'_>,
+    control: &mut QueuedOutput<'_>,
+    demo: bool,
+) -> io::Result<()> {
+    announce(runtime, control, demo)?;
+    let mut view = View::default();
+    loop {
+        story.pump(Instant::now())?;
+        control.pump(Instant::now())?;
+        // Input first: a cancellation observed before acceptance wins the race.
+        let event = input.poll(Duration::from_millis(25))?;
+        handle_input(runtime, &mut view, event, control)?;
+        for event in runtime.poll() {
+            handle_event(runtime, &mut view, event, story, control)?;
+        }
+        show_preview(runtime, &mut view, story, control)?;
+        if runtime.shutdown() == Shutdown::Complete {
+            return drain_on_exit(runtime, &view, input, story, control);
+        }
+        control.flush()?;
+        story.pump(Instant::now())?;
+        control.pump(Instant::now())?;
+        if runtime.view().phase() == Phase::Closing {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+fn announce(
+    runtime: &mut dyn ApplicationSession,
     control: &mut QueuedOutput<'_>,
     demo: bool,
 ) -> io::Result<()> {
@@ -107,7 +132,7 @@ fn drive(
             "Demo harbour-v1: five prerecorded turns; your choices do not alter the recorded fiction. Exhaustion never switches to a live backend."
         )?;
     }
-    if runtime.controller().game().is_some() {
+    if runtime.view().game().is_some() {
         writeln!(
             control,
             "Resumed game; loading makes no inference call. Empty line continues."
@@ -119,135 +144,149 @@ fn drive(
             "Brief: enter a nonblank adventure idea. /help lists commands."
         )?;
     }
-    control.flush()?;
-    let mut view = View::default();
-    loop {
-        story.pump(Instant::now())?;
-        control.pump(Instant::now())?;
-        // Input first: a cancellation observed before acceptance wins the race.
-        match input.poll(Duration::from_millis(25))? {
-            InputEvent::Pending => (),
-            InputEvent::Eof => {
+    control.flush()
+}
+fn handle_input(
+    runtime: &mut dyn ApplicationSession,
+    view: &mut View,
+    event: InputEvent,
+    control: &mut QueuedOutput<'_>,
+) -> io::Result<()> {
+    match event {
+        InputEvent::Pending => (),
+        InputEvent::Eof => {
+            runtime.dispatch(Intent::Quit).map_err(io::Error::other)?;
+        }
+        InputEvent::Interrupt => {
+            if matches!(runtime.view().phase(), Phase::Running | Phase::Cancelling) {
+                runtime.dispatch(Intent::Cancel).map_err(io::Error::other)?;
+                writeln!(control, "Cancellation requested; waiting for cleanup.")?;
+            } else {
                 runtime.dispatch(Intent::Quit).map_err(io::Error::other)?;
             }
-            InputEvent::Interrupt => {
-                if matches!(
-                    runtime.controller().phase(),
-                    Phase::Running | Phase::Cancelling
-                ) {
-                    runtime.dispatch(Intent::Cancel).map_err(io::Error::other)?;
-                    writeln!(control, "Cancellation requested; waiting for cleanup.")?;
-                } else {
-                    runtime.dispatch(Intent::Quit).map_err(io::Error::other)?;
-                }
-            }
-            InputEvent::Line(line) => view.line(runtime, &line, control)?,
         }
-        for event in runtime.poll() {
-            let PersistenceEvent::Generation { acceptance, .. } = event else {
-                if matches!(&event, PersistenceEvent::Loaded { .. }) {
-                    view.edit = Edit::None;
-                    view.printed.clear();
-                }
-                storage_event(runtime, event, control)?;
-                continue;
-            };
-            match acceptance {
-                Acceptance::Committed => view.committed(runtime, story, control)?,
-                Acceptance::Failed => {
-                    if !view.printed.is_empty() {
-                        writeln!(story)?;
-                        writeln!(control, "[tentative preview discarded; no turn committed]")?;
-                    }
-                    view.printed.clear();
-                    show_failure(runtime, control)?;
-                    if runtime.controller().phase() == Phase::Faulted {
-                        writeln!(control, "The worker is unavailable; use /quit.")?;
-                    } else {
-                        writeln!(
-                            control,
-                            "Use /retry to repeat the failed intent, or /quit. /diagnostics shows retained evidence."
-                        )?;
-                    }
-                }
-                Acceptance::Closed | Acceptance::Ignored => (),
-            }
+        InputEvent::Line(line) => view.line(runtime, &line, control)?,
+    }
+    Ok(())
+}
+fn handle_event(
+    runtime: &mut dyn ApplicationSession,
+    view: &mut View,
+    event: PersistenceEvent,
+    story: &mut QueuedOutput<'_>,
+    control: &mut QueuedOutput<'_>,
+) -> io::Result<()> {
+    let PersistenceEvent::Generation { acceptance, .. } = event else {
+        if matches!(&event, PersistenceEvent::Loaded { .. }) {
+            view.edit = Edit::None;
+            view.printed.clear();
         }
-        if runtime.controller().phase() == Phase::Running {
-            let preview = runtime.controller().preview();
-            if preview.len() > view.printed.len() {
-                if view.printed.is_empty() {
-                    writeln!(control, "[tentative preview; final validation pending]")?;
-                    control.flush()?;
-                }
-                story.write_all(&preview.as_bytes()[view.printed.len()..])?;
-                story.flush()?;
-                view.printed = preview.to_owned();
-            }
-        }
-        if runtime.shutdown() == Shutdown::DrainingOutput {
+        return storage_event(runtime, event, control);
+    };
+    match acceptance {
+        Acceptance::Committed => view.committed(runtime, story, control)?,
+        Acceptance::Failed => {
             if !view.printed.is_empty() {
                 writeln!(story)?;
-                writeln!(control, "[tentative preview discarded on exit]")?;
+                writeln!(control, "[tentative preview discarded; no turn committed]")?;
             }
-            writeln!(
-                control,
-                "Session closed; durability={:?}.",
-                runtime.durability()
-            )?;
-            control.flush()?;
-            // The worker is already joined. Drain queued bytes before reporting
-            // success, with an absolute bound even if a reader keeps trickling.
-            let deadline = Instant::now() + output::STALL_LIMIT;
-            let check_deadline = || {
-                if Instant::now() >= deadline {
-                    Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "terminal output did not drain on exit",
-                    ))
-                } else {
-                    Ok(())
-                }
-            };
-            loop {
-                check_deadline()?;
-                story.pump(Instant::now())?;
-                control.pump(Instant::now())?;
-                check_deadline()?;
-                if story.is_empty() && control.is_empty() {
-                    runtime.output_drained();
-                    return Ok(());
-                }
-                if matches!(
-                    input.poll(Duration::from_millis(25))?,
-                    InputEvent::Interrupt
-                ) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Interrupted,
-                        "terminal output drain interrupted",
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(1));
+            view.printed.clear();
+            show_failure(runtime, control)?;
+            if runtime.view().phase() == Phase::Faulted {
+                writeln!(control, "The worker is unavailable; use /quit.")?;
+            } else {
+                writeln!(
+                    control,
+                    "Use /retry to repeat the failed intent, or /quit. /diagnostics shows retained evidence."
+                )?;
             }
         }
-        control.flush()?;
+        Acceptance::Closed | Acceptance::Ignored => (),
+    }
+    Ok(())
+}
+fn show_preview(
+    runtime: &mut dyn ApplicationSession,
+    view: &mut View,
+    story: &mut QueuedOutput<'_>,
+    control: &mut QueuedOutput<'_>,
+) -> io::Result<()> {
+    if runtime.view().phase() != Phase::Running {
+        return Ok(());
+    }
+    let preview = runtime.view().preview();
+    if preview.len() > view.printed.len() {
+        if view.printed.is_empty() {
+            writeln!(control, "[tentative preview; final validation pending]")?;
+            control.flush()?;
+        }
+        story.write_all(&preview.as_bytes()[view.printed.len()..])?;
+        story.flush()?;
+        // The preview only grows while running: append the new tail, never recopy.
+        view.printed.push_str(&preview[view.printed.len()..]);
+    }
+    Ok(())
+}
+fn drain_on_exit(
+    runtime: &mut dyn ApplicationSession,
+    view: &View,
+    input: &mut dyn Input,
+    story: &mut QueuedOutput<'_>,
+    control: &mut QueuedOutput<'_>,
+) -> io::Result<()> {
+    if !view.printed.is_empty() {
+        writeln!(story)?;
+        writeln!(control, "[tentative preview discarded on exit]")?;
+    }
+    writeln!(
+        control,
+        "Session closed; durability={:?}.",
+        runtime.durability()
+    )?;
+    control.flush()?;
+    // The worker is already joined. Drain queued bytes before reporting
+    // success, with an absolute bound even if a reader keeps trickling.
+    let deadline = Instant::now() + output::STALL_LIMIT;
+    let check_deadline = || {
+        if Instant::now() >= deadline {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "terminal output did not drain on exit",
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    loop {
+        check_deadline()?;
         story.pump(Instant::now())?;
         control.pump(Instant::now())?;
-        if runtime.controller().phase() == Phase::Closing {
-            std::thread::sleep(Duration::from_millis(10));
+        check_deadline()?;
+        if story.is_empty() && control.is_empty() {
+            return Ok(());
         }
+        if matches!(
+            input.poll(Duration::from_millis(25))?,
+            InputEvent::Interrupt
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "terminal output drain interrupted",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 impl View {
     fn dispatch(
         &mut self,
-        runtime: &mut dyn HeadlessSession,
+        runtime: &mut dyn ApplicationSession,
         intent: Intent,
         control: &mut dyn Write,
     ) -> io::Result<bool> {
         match runtime.dispatch(intent) {
             Ok(()) => {
-                if runtime.controller().phase() == Phase::Running {
+                if runtime.view().phase() == Phase::Running {
                     self.printed.clear();
                     writeln!(
                         control,
@@ -262,17 +301,53 @@ impl View {
             }
         }
     }
+    /// Each layer either consumes the line or passes it on, in this order:
+    /// always-available commands, storage commands, the play gate, retry, an
+    /// in-progress outline edit, play commands, then stage input.
     fn line(
         &mut self,
-        runtime: &mut dyn HeadlessSession,
+        runtime: &mut dyn ApplicationSession,
         line: &str,
         control: &mut dyn Write,
     ) -> io::Result<()> {
         let trimmed = line.trim();
+        if self.always_available(runtime, trimmed, control)?
+            || storage_line(runtime, trimmed, control)?
+            || !accepts_play_input(runtime, control)?
+        {
+            return Ok(());
+        }
+        if trimmed == "/retry" {
+            self.dispatch(runtime, Intent::Retry, control)?;
+            return Ok(());
+        }
+        if self.outline_edit(runtime, line, control)?
+            || self.play_command(runtime, trimmed, control)?
+        {
+            return Ok(());
+        }
+        let text = if let Some(escaped) = trimmed.strip_prefix("//") {
+            format!("/{escaped}")
+        } else if trimmed.starts_with('/') {
+            writeln!(
+                control,
+                "Rejected: unsupported command. /help lists commands; // sends a literal slash."
+            )?;
+            return Ok(());
+        } else {
+            line.to_owned()
+        };
+        self.stage_input(runtime, trimmed, text, control)
+    }
+    fn always_available(
+        &mut self,
+        runtime: &mut dyn ApplicationSession,
+        trimmed: &str,
+        control: &mut dyn Write,
+    ) -> io::Result<bool> {
         match trimmed {
             "/quit" => {
                 self.dispatch(runtime, Intent::Quit, control)?;
-                return Ok(());
             }
             "/cancel" => {
                 self.dispatch(runtime, Intent::Cancel, control)?;
@@ -280,102 +355,60 @@ impl View {
                     control,
                     "Cancellation requested (only active generation is affected)."
                 )?;
-                return Ok(());
             }
-            "/help" => {
-                write!(control, "{HELP}")?;
-                return Ok(());
-            }
-            "/inspect" => {
-                inspect(runtime, control)?;
-                return Ok(());
-            }
-            "/diagnostics" => {
-                diagnostics(runtime, control)?;
-                return Ok(());
-            }
-            _ => (),
+            "/help" => write!(control, "{HELP}")?,
+            "/inspect" => inspect(runtime, control)?,
+            "/diagnostics" => diagnostics(runtime, control)?,
+            _ => return Ok(false),
         }
-        if let Some(command) = persistence_command(trimmed) {
-            let result = match command {
-                Ok(PersistenceCommand::Save { copy }) => runtime.save(copy),
-                Ok(PersistenceCommand::List(page)) => runtime.list(page),
-                Ok(PersistenceCommand::Load(command)) => runtime.load(command),
-                Ok(PersistenceCommand::Rewind(count)) => runtime.dispatch(Intent::Rewind(count)),
-                Err(message) => {
-                    writeln!(control, "Rejected: {message}")?;
-                    return Ok(());
+        Ok(true)
+    }
+    fn outline_edit(
+        &mut self,
+        runtime: &mut dyn ApplicationSession,
+        line: &str,
+        control: &mut dyn Write,
+    ) -> io::Result<bool> {
+        match std::mem::replace(&mut self.edit, Edit::None) {
+            Edit::Title => match WorldTitle::new(line) {
+                Ok(title) => {
+                    self.edit = Edit::Description(title);
+                    writeln!(control, "Description: enter a nonblank replacement.")?;
                 }
-            };
-            match result {
-                Ok(()) => writeln!(
-                    control,
-                    "Storage operation started; /inspect and /quit remain available."
-                )?,
-                Err(error) => writeln!(control, "Rejected: {error}")?,
-            }
-            return Ok(());
-        }
-        if runtime.storage_busy() || runtime.shutdown() != Shutdown::Open {
-            writeln!(control, "Rejected: storage or shutdown is in progress.")?;
-            return Ok(());
-        }
-        if matches!(
-            runtime.controller().phase(),
-            Phase::Running | Phase::Cancelling | Phase::Closing | Phase::Closed | Phase::Faulted
-        ) {
-            writeln!(
-                control,
-                "Rejected: generation or cleanup is in progress, or the worker is unavailable. Use /cancel or /quit."
-            )?;
-            return Ok(());
-        }
-        if trimmed == "/retry" {
-            self.dispatch(runtime, Intent::Retry, control)?;
-            return Ok(());
-        }
-        let edit = std::mem::replace(&mut self.edit, Edit::None);
-        match edit {
-            Edit::Title => {
-                match WorldTitle::new(line) {
-                    Ok(title) => {
-                        self.edit = Edit::Description(title);
-                        writeln!(control, "Description: enter a nonblank replacement.")?;
-                    }
-                    Err(e) => {
-                        self.edit = Edit::Title;
-                        writeln!(control, "Rejected: {e}. Title:")?;
+                Err(e) => {
+                    self.edit = Edit::Title;
+                    writeln!(control, "Rejected: {e}. Title:")?;
+                }
+            },
+            Edit::Description(title) => match WorldDescription::new(line) {
+                Ok(description) => {
+                    if self.dispatch(
+                        runtime,
+                        Intent::ReplaceOutline(WorldOutline::new(title, description)),
+                        control,
+                    )? {
+                        show_stage(runtime, control)?;
                     }
                 }
-                return Ok(());
-            }
-            Edit::Description(title) => {
-                match WorldDescription::new(line) {
-                    Ok(description) => {
-                        if self.dispatch(
-                            runtime,
-                            Intent::ReplaceOutline(WorldOutline::new(title, description)),
-                            control,
-                        )? {
-                            show_stage(runtime, control)?;
-                        }
-                    }
-                    Err(e) => {
-                        self.edit = Edit::Description(title);
-                        writeln!(control, "Rejected: {e}. Description:")?;
-                    }
+                Err(e) => {
+                    self.edit = Edit::Description(title);
+                    writeln!(control, "Rejected: {e}. Description:")?;
                 }
-                return Ok(());
-            }
-            Edit::None => (),
+            },
+            Edit::None => return Ok(false),
         }
-        if trimmed == "/edit" && matches!(runtime.controller().stage(), Stage::OutlineReview { .. })
-        {
+        Ok(true)
+    }
+    fn play_command(
+        &mut self,
+        runtime: &mut dyn ApplicationSession,
+        trimmed: &str,
+        control: &mut dyn Write,
+    ) -> io::Result<bool> {
+        if trimmed == "/edit" && matches!(runtime.view().stage(), Stage::OutlineReview { .. }) {
             self.edit = Edit::Title;
             writeln!(control, "Title: enter a nonblank replacement.")?;
-            return Ok(());
-        }
-        if let Some(number) = trimmed.strip_prefix("/action ") {
+        } else if let Some(number) = trimmed.strip_prefix("/action ") {
             match number.parse::<usize>() {
                 Ok(number) => {
                     self.dispatch(runtime, Intent::Action(number), control)?;
@@ -384,29 +417,25 @@ impl View {
                     writeln!(control, "Rejected: /action requires a one-based number.")?;
                 }
             }
-            return Ok(());
-        }
-        if trimmed == "/event" {
+        } else if trimmed == "/event" {
             self.dispatch(
                 runtime,
                 Intent::Turn(TurnDirection::InterestingEvent),
                 control,
             )?;
-            return Ok(());
-        }
-        let text = if let Some(escaped) = trimmed.strip_prefix("//") {
-            format!("/{escaped}")
         } else {
-            if trimmed.starts_with('/') {
-                writeln!(
-                    control,
-                    "Rejected: unsupported command. /help lists commands; // sends a literal slash."
-                )?;
-                return Ok(());
-            }
-            line.to_owned()
-        };
-        match runtime.controller().stage() {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+    fn stage_input(
+        &mut self,
+        runtime: &mut dyn ApplicationSession,
+        trimmed: &str,
+        text: String,
+        control: &mut dyn Write,
+    ) -> io::Result<()> {
+        match runtime.view().stage() {
             Stage::Brief => match Brief::new(&text) {
                 Ok(brief) => {
                     self.dispatch(runtime, Intent::SubmitBrief(brief), control)?;
@@ -453,11 +482,11 @@ impl View {
     }
     fn committed(
         &mut self,
-        runtime: &dyn HeadlessSession,
+        runtime: &dyn ApplicationSession,
         story: &mut dyn Write,
         control: &mut dyn Write,
     ) -> io::Result<()> {
-        if let Some(game) = runtime.controller().game() {
+        if let Some(game) = runtime.view().game() {
             let final_text = game
                 .turns()
                 .last()
@@ -465,7 +494,7 @@ impl View {
                 .turn()
                 .narrative()
                 .as_str();
-            if final_text.starts_with(&self.printed) && !runtime.controller().preview_incomplete() {
+            if final_text.starts_with(&self.printed) && !runtime.view().preview_incomplete() {
                 story.write_all(&final_text.as_bytes()[self.printed.len()..])?;
             } else {
                 writeln!(story)?;
@@ -508,8 +537,57 @@ impl View {
         Ok(())
     }
 }
-fn show_stage(runtime: &dyn HeadlessSession, control: &mut dyn Write) -> io::Result<()> {
-    match runtime.controller().stage() {
+/// Storage commands are parsed before any effect or lifecycle edit.
+fn storage_line(
+    runtime: &mut dyn ApplicationSession,
+    trimmed: &str,
+    control: &mut dyn Write,
+) -> io::Result<bool> {
+    let Some(command) = persistence_command(trimmed) else {
+        return Ok(false);
+    };
+    let result = match command {
+        Ok(PersistenceCommand::Save(slot)) => runtime.save(slot),
+        Ok(PersistenceCommand::List(page)) => runtime.list(page),
+        Ok(PersistenceCommand::Load(command)) => runtime.load(command),
+        Ok(PersistenceCommand::Rewind(count)) => runtime.dispatch(Intent::Rewind(count)),
+        Err(message) => {
+            writeln!(control, "Rejected: {message}")?;
+            return Ok(true);
+        }
+    };
+    match result {
+        Ok(()) => writeln!(
+            control,
+            "Storage operation started; /inspect and /quit remain available."
+        )?,
+        Err(error) => writeln!(control, "Rejected: {error}")?,
+    }
+    Ok(true)
+}
+/// Play input is only taken while no storage, shutdown or generation is busy.
+fn accepts_play_input(
+    runtime: &dyn ApplicationSession,
+    control: &mut dyn Write,
+) -> io::Result<bool> {
+    if runtime.storage_busy() || runtime.shutdown() != Shutdown::Open {
+        writeln!(control, "Rejected: storage or shutdown is in progress.")?;
+        return Ok(false);
+    }
+    if matches!(
+        runtime.view().phase(),
+        Phase::Running | Phase::Cancelling | Phase::Closing | Phase::Closed | Phase::Faulted
+    ) {
+        writeln!(
+            control,
+            "Rejected: generation or cleanup is in progress, or the worker is unavailable. Use /cancel or /quit."
+        )?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+fn show_stage(runtime: &dyn ApplicationSession, control: &mut dyn Write) -> io::Result<()> {
+    match runtime.view().stage() {
         Stage::OutlineReview { outline, .. } => {
             writeln!(
                 control,
@@ -535,8 +613,8 @@ fn show_stage(runtime: &dyn HeadlessSession, control: &mut dyn Write) -> io::Res
     }
     Ok(())
 }
-fn show_failure(runtime: &dyn HeadlessSession, control: &mut dyn Write) -> io::Result<()> {
-    match runtime.controller().failure() {
+fn show_failure(runtime: &dyn ApplicationSession, control: &mut dyn Write) -> io::Result<()> {
+    match runtime.view().failure() {
         Some(Failure::Generation(e)) => {
             writeln!(control, "Generation failed: {e}. State unchanged.")
         }
@@ -548,25 +626,32 @@ fn show_failure(runtime: &dyn HeadlessSession, control: &mut dyn Write) -> io::R
         None => Ok(()),
     }
 }
-fn diagnostics(runtime: &dyn HeadlessSession, control: &mut dyn Write) -> io::Result<()> {
+fn diagnostics(runtime: &dyn ApplicationSession, control: &mut dyn Write) -> io::Result<()> {
     if let Some(error) = runtime.storage_failure() {
         writeln!(
             control,
             "Storage failure: operation={:?} stage={:?} kind={:?} visibility={:?}: {}",
-            error.operation, error.stage, error.kind, error.visibility, error
+            error.operation(),
+            error.stage(),
+            error.kind(),
+            error.visibility(),
+            error
         )?;
     }
-    let failure = match runtime.controller().failure() {
+    let failure = match runtime.view().failure() {
         Some(Failure::Generation(e)) | Some(Failure::Cancelled { rejected: Err(e) }) => Some(e),
         _ => None,
     };
     if let Some(e) = failure {
         // Debug string display escapes control characters. The retained values
         // remain byte-exact; lossy transport display is only a terminal view.
+        match e.raw_response() {
+            Some(raw) => writeln!(control, "Candidate: {:?}", raw.as_str())?,
+            None => writeln!(control, "Candidate: none (no backend call was made)")?,
+        }
         writeln!(
             control,
-            "Candidate: {:?}\nTransport stdout (lossy display): {:?}\nTransport stderr (lossy display): {:?}",
-            e.raw_response().as_str(),
+            "Transport stdout (lossy display): {:?}\nTransport stderr (lossy display): {:?}",
             e.diagnostics().stdout_lossy(),
             e.diagnostics().stderr_lossy()
         )?;
@@ -575,8 +660,8 @@ fn diagnostics(runtime: &dyn HeadlessSession, control: &mut dyn Write) -> io::Re
     }
     Ok(())
 }
-fn inspect(runtime: &dyn HeadlessSession, control: &mut dyn Write) -> io::Result<()> {
-    let c = runtime.controller();
+fn inspect(runtime: &dyn ApplicationSession, control: &mut dyn Write) -> io::Result<()> {
+    let c = runtime.view();
     writeln!(
         control,
         "Inspection: phase={:?} revision={}",
@@ -644,7 +729,7 @@ fn inspect(runtime: &dyn HeadlessSession, control: &mut dyn Write) -> io::Result
 }
 
 fn storage_event(
-    runtime: &dyn HeadlessSession,
+    runtime: &dyn ApplicationSession,
     event: PersistenceEvent,
     control: &mut dyn Write,
 ) -> io::Result<()> {
@@ -654,7 +739,7 @@ fn storage_event(
             "Saved: {} disk_revision={} turns={} durability={:?}",
             receipt.metadata.id.as_str(),
             receipt.metadata.revision.get(),
-            runtime.controller().game().map_or(0, |g| g.turns().len()),
+            runtime.view().game().map_or(0, |g| g.turns().len()),
             runtime.durability()
         ),
         PersistenceEvent::Loaded {
@@ -675,7 +760,7 @@ fn storage_event(
                 writeln!(
                     control,
                     "Unknown optional field (omitted on resave): {}",
-                    display_text(&field)
+                    display_text(field.location())
                 )?;
             }
             inspect(runtime, control)
@@ -685,11 +770,11 @@ fn storage_event(
             writeln!(
                 control,
                 "Storage failed: {error}; visibility={:?}; durability={:?}.",
-                error.visibility,
+                error.visibility(),
                 runtime.durability()
             )?;
             if matches!(
-                error.operation,
+                error.operation(),
                 StorageOperation::Create | StorageOperation::Replace | StorageOperation::Reconcile
             ) {
                 writeln!(
@@ -697,7 +782,7 @@ fn storage_event(
                     "Canonical story remains in memory; save failed; use /save. The in-memory revision may be lost on exit."
                 )?;
             }
-            if error.operation == StorageOperation::Load {
+            if error.operation() == StorageOperation::Load {
                 writeln!(
                     control,
                     "Primary loads never fall back automatically. To inspect or recover a backup, use --backup explicitly."
@@ -722,23 +807,39 @@ pub fn render_listing(page: &SavePageResult, out: &mut dyn Write) -> io::Result<
     }
     for entry in &page.entries {
         write!(out, "{} ", entry.id.as_str())?;
-        match &entry.status {
-            SaveListingStatus::Valid {
-                title,
-                saved_at,
-                turn_count,
-                source,
-            } => writeln!(
+        let (primary, backup) = match &entry.status {
+            SaveListingStatus::Inspected { primary, backup } => {
+                (primary, *backup == BackupCopy::Present)
+            }
+            // Not inspected under the slot lock: no claim about either copy.
+            SaveListingStatus::Busy => {
+                writeln!(out, "status=Busy backup=unknown")?;
+                continue;
+            }
+            SaveListingStatus::Unreadable => {
+                writeln!(out, "status=Unreadable backup=unknown")?;
+                continue;
+            }
+        };
+        match primary {
+            PrimaryCopy::Valid(summary) => writeln!(
                 out,
-                "title={} turns={} source={:?} saved_at_unix={}.{:03} backup={}",
-                display_text(title),
-                turn_count,
-                source,
-                saved_at.unix_seconds(),
-                saved_at.nanoseconds() / 1_000_000,
-                entry.backup_available
+                "title={} turns={} source={:?} saved_at_unix={}.{:03} backup={backup}",
+                display_text(summary.title.as_str()),
+                summary.turns.get(),
+                summary.source,
+                summary.saved_at.unix_seconds(),
+                summary.saved_at.nanoseconds() / 1_000_000,
             )?,
-            status => writeln!(out, "status={status:?} backup={}", entry.backup_available)?,
+            PrimaryCopy::Missing if backup => writeln!(out, "status=BackupOnly backup=true")?,
+            PrimaryCopy::Missing => writeln!(out, "status=Missing backup=false")?,
+            PrimaryCopy::Corrupt => writeln!(out, "status=Corrupt backup={backup}")?,
+            PrimaryCopy::FutureVersion { version } => writeln!(
+                out,
+                "status=FutureVersion version={} backup={backup}",
+                version.get()
+            )?,
+            PrimaryCopy::Unreadable => writeln!(out, "status=Unreadable backup={backup}")?,
         }
     }
     if let Some(next) = &page.next {
@@ -758,21 +859,21 @@ pub fn render_saved_game(stored: &StoredGame, out: &mut dyn Write) -> io::Result
         stored.metadata.id.as_str(),
         stored.copy,
         stored.metadata.revision.get(),
-        stored.snapshot.source
+        stored.snapshot.source()
     )?;
     writeln!(
         out,
         "Title: {}\nTurns: {}\nActive limits: {:?}\nOriginal limits: {:?}",
-        display_text(stored.snapshot.game.world().outline().title().as_str()),
-        stored.snapshot.game.turns().len(),
-        stored.snapshot.game.limits(),
-        stored.snapshot.game.original_limits()
+        display_text(stored.snapshot.game().world().outline().title().as_str()),
+        stored.snapshot.game().turns().len(),
+        stored.snapshot.game().limits(),
+        stored.snapshot.game().original_limits()
     )?;
     for field in &stored.unrecognized_fields {
         writeln!(
             out,
             "Unknown optional field (omitted on resave): {}",
-            display_text(field)
+            display_text(field.location())
         )?;
     }
     Ok(())
